@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+PyJWT
+bcrypt
+sqlalchemy
+pydantic-settings
+langgraph
+langchain-core
+langchain-ollama
+pytest

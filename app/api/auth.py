@@ -1,0 +1,29 @@
+"""Staff login. No public registration — management side only."""
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+
+from app import crud, schemas
+from app.api.deps import get_current_user
+from app.core.security import create_access_token
+from app.db.session import get_db
+from app.models.user import User
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+@router.post("/login", response_model=schemas.Token)
+def login(payload: schemas.LoginRequest, db: Session = Depends(get_db)):
+    user = crud.authenticate_user(db, payload.email, payload.password)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return schemas.Token(access_token=create_access_token(str(user.id)))
+
+
+@router.get("/me", response_model=schemas.UserResponse)
+def read_me(current_user: User = Depends(get_current_user)):
+    return current_user
