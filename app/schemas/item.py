@@ -38,6 +38,7 @@ class ItemCreate(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def coerce_ticket_text(cls, data):
+        """Accept a raw string, or a one-key body whose value is a placeholder."""
         if isinstance(data, str):
             return {"ticket_text": data}
         if isinstance(data, dict) and "ticket_text" not in data and len(data) == 1:

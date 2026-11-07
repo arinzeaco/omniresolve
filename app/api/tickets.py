@@ -1,14 +1,22 @@
 """Public customer ticket intake and listing."""
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app import crud, schemas
-from app.api.deps import limit_tickets
-from app.services.ticket_processing import process_ticket_text
+from app.api.deps import get_current_user, limit_tickets
+from app.models.user import User
+from app.services.ticket_processing import approve_or_reject_refund, process_ticket_text
 from app.db.session import get_db
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
+
+
+class RefundApprovalRequest(BaseModel):
+    """Body for POST /tickets/{id}/approve-refund."""
+
+    approved: bool
 
 
 @router.post(
@@ -18,6 +26,7 @@ router = APIRouter(prefix="/tickets", tags=["tickets"])
     dependencies=[Depends(limit_tickets)],
 )
 def submit_ticket(item: schemas.ItemCreate, db: Session = Depends(get_db)):
+    """Public intake. `limit_tickets` enforces the IP window before the graph runs."""
     return process_ticket_text(db, item.ticket_text)
 
 
@@ -27,11 +36,25 @@ def list_tickets(
     limit: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
+    """Public page of tickets, newest first."""
     return crud.get_items(db, skip=skip, limit=limit)
+
+
+@router.post("/{ticket_id}/approve-refund", response_model=schemas.ItemSubmitResponse)
+def approve_refund(
+    ticket_id: int,
+    body: RefundApprovalRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Staff approval gate: post the refund or send the ticket back to diagnosis."""
+    _ = current_user
+    return approve_or_reject_refund(db, ticket_id, body.approved)
 
 
 @router.get("/{ticket_id}", response_model=schemas.ItemResponse)
 def read_ticket(ticket_id: int, db: Session = Depends(get_db)):
+    """Public read of one ticket. Missing ids are 404."""
     db_item = crud.get_item(db, ticket_id)
     if db_item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")

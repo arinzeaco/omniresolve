@@ -8,6 +8,8 @@ from app.db.base import Base
 
 
 class Item(Base):
+    """Support ticket row. `action` stores the graph field action_taken."""
+
     __tablename__ = "items"
 
     id = Column(Integer, primary_key=True, index=True)
@@ -18,4 +20,5 @@ class Item(Base):
     action = Column(Text, nullable=True)
     summary = Column(Text, nullable=True)
     status = Column(String(50), nullable=True, index=True)
+    # Naive UTC. The column has no timezone.
     timestamp = Column(DateTime, nullable=True, default=datetime.utcnow)

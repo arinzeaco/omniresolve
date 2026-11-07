@@ -17,6 +17,7 @@ router = APIRouter(
 
 @router.post("/", status_code=status.HTTP_201_CREATED)
 def create_item(item: schemas.ItemCreate, db: Session = Depends(get_db)):
+    """Staff intake. Same graph path as POST /tickets/."""
     return process_ticket_text(db, item.ticket_text)
 
 
@@ -26,11 +27,13 @@ def read_items(
     limit: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
+    """Staff page of tickets, newest first."""
     return crud.get_items(db, skip=skip, limit=limit)
 
 
 @router.get("/{item_id}", response_model=schemas.ItemResponse)
 def read_item(item_id: int, db: Session = Depends(get_db)):
+    """Staff read of one item. Missing ids are 404."""
     db_item = crud.get_item(db, item_id)
     if db_item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
@@ -43,6 +46,7 @@ def update_item(
     item: schemas.ItemUpdate,
     db: Session = Depends(get_db),
 ):
+    """Patch stored columns directly. This does not re-run the graph."""
     db_item = crud.get_item(db, item_id)
     if db_item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
@@ -51,6 +55,7 @@ def update_item(
 
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_item(item_id: int, db: Session = Depends(get_db)):
+    """Delete one item. Missing ids are 404. The Qdrant point is left in place."""
     db_item = crud.get_item(db, item_id)
     if db_item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")

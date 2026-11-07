@@ -8,14 +8,17 @@ from app.schemas.user import UserCreate, UserUpdate
 
 
 def get_user(db: Session, user_id: int) -> User | None:
+    """Return one staff user, or None when the id is missing."""
     return db.query(User).filter(User.id == user_id).first()
 
 
 def get_user_by_email(db: Session, email: str) -> User | None:
+    """Look up a staff user. The email is matched in lowercase."""
     return db.query(User).filter(User.email == email.lower()).first()
 
 
 def get_users(db: Session, skip: int = 0, limit: int = 10) -> list[User]:
+    """Page of staff users in id order."""
     return db.query(User).offset(skip).limit(limit).all()
 
 
@@ -30,6 +33,7 @@ def authenticate_user(db: Session, email: str, password: str) -> User | None:
 
 
 def create_user(db: Session, user: UserCreate) -> User:
+    """Insert a staff user. The password is stored as a bcrypt hash."""
     db_user = User(
         email=user.email.lower(),
         hashed_password=hash_password(user.password),
@@ -41,6 +45,7 @@ def create_user(db: Session, user: UserCreate) -> User:
 
 
 def update_user(db: Session, db_user: User, user: UserUpdate) -> User:
+    """Apply a partial update. A new password is hashed before it is saved."""
     data = user.model_dump(exclude_unset=True)
     password = data.pop("password", None)
     if "email" in data and data["email"]:
@@ -55,5 +60,6 @@ def update_user(db: Session, db_user: User, user: UserUpdate) -> User:
 
 
 def delete_user(db: Session, db_user: User) -> None:
+    """Delete the staff row and commit."""
     db.delete(db_user)
     db.commit()

@@ -6,6 +6,8 @@ from app.db.base import Base
 
 
 class User(Base):
+    """Staff account. The API response never includes hashed_password."""
+
     __tablename__ = "users"
 
     id = Column(Integer, primary_key=True, index=True)

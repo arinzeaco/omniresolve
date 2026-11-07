@@ -12,8 +12,10 @@ from app.core.security import decode_access_token
 from app.db.session import get_db
 from app.models.user import User
 
+# auto_error=False so a missing header gets the same 401 as a bad token.
 bearer_scheme = HTTPBearer(auto_error=False)
 
+# Shared window for public POST /tickets/.
 limit_tickets = RateLimiter(
     max_requests=settings.ticket_rate_limit,
     window_seconds=settings.ticket_rate_window_seconds,
@@ -24,6 +26,7 @@ def get_current_user(
     creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
+    """Staff user for a Bearer token. Missing, bad, or inactive tokens are 401."""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",

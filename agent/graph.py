@@ -1,26 +1,56 @@
+"""Compiled ticket graph: supervisor, knowledge base, then triage or billing.
+
+Rejected refunds set skip_billing and re-enter at diagnosis.
+Reflection may retry diagnosis, then the graph ends.
+"""
+
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import StateGraph, START, END
 
-from agent.nodes import (triage_node, diagnosis_node,
-                   action_taken_node, massages_node, reflection_node,
-                   billing_node, refund_node)
+from agent.nodes import (
+    triage_node,
+    diagnosis_node,
+    action_taken_node,
+    massages_node,
+    reflection_node,
+    billing_node,
+    refund_node,
+    knowledge_base_node,
+    refund_approval_node,
+)
 from agent.supervisor import supervisor_node
 from agent.state import TicketState, TicketType
 
+# Keep in step with the "Attempt n/3" text in reflection_node.
 MAX_REFLECTION_ATTEMPTS = 3
 
 
 def route_after_reflection(state: TicketState) -> str:
+    """Leave the loop when the action works or the retry cap is hit."""
     if state.action_ok or state.retry_count >= MAX_REFLECTION_ATTEMPTS:
         return "done"
     return "re_diagnosis"
 
+
 def route_from_supervisor(state: TicketState) -> str:
+    """Send billing to the refund path unless this run already rejected one."""
+    if state.skip_billing:
+        return "diagnosis"
     if state.ticket_type == TicketType.BILLING:
         return "billing"
     return "triage"
 
+
+def route_after_approval(state: TicketState) -> str:
+    """Post the refund only after staff approval. Rejection goes to diagnosis."""
+    if state.refund_approved:
+        return "refund"
+    return "diagnosis"
+
+
 builder = StateGraph(TicketState)
 builder.add_node("supervisor", supervisor_node)
+builder.add_node("knowledge_base", knowledge_base_node)
 builder.add_node("triage", triage_node)
 builder.add_node("diagnosis", diagnosis_node)
 builder.add_node("action_taken", action_taken_node)
@@ -28,13 +58,19 @@ builder.add_node("reflection", reflection_node)
 
 
 builder.add_node("billing", billing_node)
+builder.add_node("refund_approval", refund_approval_node)
 builder.add_node("refund", refund_node)
 
 builder.add_node("messages_node", massages_node)
 
 builder.add_edge(START, "supervisor")
-builder.add_conditional_edges("supervisor", route_from_supervisor,
-                              {"triage": "triage","billing":"billing"})
+# Similar tickets are retrieved before the billing / triage split.
+builder.add_edge("supervisor", "knowledge_base")
+builder.add_conditional_edges(
+    "knowledge_base",
+    route_from_supervisor,
+    {"triage": "triage", "billing": "billing", "diagnosis": "diagnosis"},
+)
 builder.add_edge("triage", "diagnosis")
 builder.add_edge("diagnosis", "action_taken")
 builder.add_edge("action_taken", "reflection")
@@ -44,17 +80,25 @@ builder.add_conditional_edges(
     {"re_diagnosis": "diagnosis", "done": "messages_node"},
 )
 
-builder.add_edge("billing", "refund")
+builder.add_edge("billing", "refund_approval")
+builder.add_conditional_edges(
+    "refund_approval",
+    route_after_approval,
+    {"refund": "refund", "diagnosis": "diagnosis"},
+)
 builder.add_edge("refund", "messages_node")
 
 builder.add_edge("messages_node", END)
 
 
 
-graph = builder.compile()
+# Checkpoints live in memory. thread_id is the ticket id so approval can resume.
+graph = builder.compile(checkpointer=MemorySaver())
 
 if __name__ == "__main__":
-    result = graph.invoke({
-        "ticket_text": "I Was debited twice"
-    })
+    # Local smoke run. A billing ticket pauses on the refund interrupt.
+    result = graph.invoke(
+        {"ticket_text": "I Was debited twice"},
+        {"configurable": {"thread_id": "cli-1"}},
+    )
     print(result)

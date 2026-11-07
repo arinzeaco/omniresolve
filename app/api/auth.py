@@ -14,6 +14,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 @router.post("/login", response_model=schemas.Token)
 def login(payload: schemas.LoginRequest, db: Session = Depends(get_db)):
+    """Issue a Bearer token. Unknown or inactive staff get 401."""
     user = crud.authenticate_user(db, payload.email, payload.password)
     if user is None:
         raise HTTPException(
@@ -26,4 +27,5 @@ def login(payload: schemas.LoginRequest, db: Session = Depends(get_db)):
 
 @router.get("/me", response_model=schemas.UserResponse)
 def read_me(current_user: User = Depends(get_current_user)):
+    """Return the staff user for the current Bearer token."""
     return current_user
