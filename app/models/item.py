@@ -1,10 +1,20 @@
 """Item table — support tickets."""
 
+import enum
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Integer, String, Text
+from sqlalchemy import Column, DateTime, Enum, Integer, String, Text
 
 from app.db.base import Base
+
+
+class TicketStatus(str, enum.Enum):
+    """Ticket lifecycle. Postgres stores the member name, not the value."""
+
+    PROCESSING = "processing"
+    PENDING_APPROVAL = "pending_approval"
+    RESOLVED = "resolved"
+    OPEN = "open"
 
 
 class Item(Base):
@@ -19,6 +29,18 @@ class Item(Base):
     diagnosis = Column(Text, nullable=True)
     action = Column(Text, nullable=True)
     summary = Column(Text, nullable=True)
-    status = Column(String(50), nullable=True, index=True)
+    email = Column(String(255), nullable=True)
+    # ORM enum only. Names are stored as strings; there is no CHECK constraint.
+    status = Column(
+        Enum(
+            TicketStatus,
+            values_callable=lambda members: [member.name for member in members],
+            native_enum=True,
+            create_constraint=False,
+            length=50,
+        ),
+        nullable=True,
+        index=True
+    )
     # Naive UTC. The column has no timezone.
     timestamp = Column(DateTime, nullable=True, default=datetime.utcnow)

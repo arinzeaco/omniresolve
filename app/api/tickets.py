@@ -7,7 +7,11 @@ from sqlalchemy.orm import Session
 from app import crud, schemas
 from app.api.deps import get_current_user, limit_tickets
 from app.models.user import User
-from app.services.ticket_processing import approve_or_reject_refund, process_ticket_text
+from app.services.ticket_processing import (
+    approve_or_reject_refund,
+    process_ticket_text,
+    provide_ticket_email,
+)
 from app.db.session import get_db
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
@@ -17,6 +21,13 @@ class RefundApprovalRequest(BaseModel):
     """Body for POST /tickets/{id}/approve-refund."""
 
     approved: bool
+    amount: float | None = None
+
+
+class EmailReply(BaseModel):
+    """Body for POST /tickets/{id}/email."""
+
+    email: str
 
 
 @router.post(
@@ -27,7 +38,7 @@ class RefundApprovalRequest(BaseModel):
 )
 def submit_ticket(item: schemas.ItemCreate, db: Session = Depends(get_db)):
     """Public intake. `limit_tickets` enforces the IP window before the graph runs."""
-    return process_ticket_text(db, item.ticket_text)
+    return process_ticket_text(db, item.ticket_text, item.email)
 
 
 @router.get("/", response_model=list[schemas.ItemResponse])
@@ -40,16 +51,26 @@ def list_tickets(
     return crud.get_items(db, skip=skip, limit=limit)
 
 
+@router.post("/{ticket_id}/email", response_model=schemas.ItemSubmitResponse)
+def reply_with_email(
+    ticket_id: int,
+    body: EmailReply,
+    db: Session = Depends(get_db),
+):
+    """Resume the ticket thread with the caller's email address."""
+    return provide_ticket_email(db, ticket_id, body.email)
+
+
 @router.post("/{ticket_id}/approve-refund", response_model=schemas.ItemSubmitResponse)
 def approve_refund(
     ticket_id: int,
     body: RefundApprovalRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user)
 ):
     """Staff approval gate: post the refund or send the ticket back to diagnosis."""
     _ = current_user
-    return approve_or_reject_refund(db, ticket_id, body.approved)
+    return approve_or_reject_refund(db, ticket_id, body.approved, body.amount)
 
 
 @router.get("/{ticket_id}", response_model=schemas.ItemResponse)

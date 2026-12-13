@@ -8,10 +8,17 @@ from sqlalchemy.orm import sessionmaker
 
 from langchain_ollama import ChatOllama
 
-from agent.nodes import TOOL_LOG
+from agent.graph import graph
+from agent.nodes import MISSING_EMAIL_MESSAGE, TOOL_LOG
 from app.db.base import Base
 from app.models.item import Item
-from app.services.ticket_processing import approve_or_reject_refund, process_ticket_text
+from app.services.ticket_processing import (
+    approve_or_reject_refund,
+    process_ticket_text,
+    provide_ticket_email,
+)
+
+CALLER_EMAIL = "ada@example.com"
 
 
 def _fake_invoke(self, prompt, **kwargs):
@@ -77,7 +84,7 @@ def test_billing_ticket_pauses_for_refund_approval(db, stub_qdrant):
     """A billing ticket waits for staff and does not post or index a refund."""
     ticket_text = "I was debited twice"
     with patch.object(ChatOllama, "invoke", _fake_invoke):
-        result = process_ticket_text(db, ticket_text)
+        result = process_ticket_text(db, ticket_text, email=CALLER_EMAIL)
     assert result["ticket_type"] == "BILLING"
     assert result["status"] == "pending_approval"
     row = db.query(Item).filter(Item.ticket_text == ticket_text).one()
@@ -92,7 +99,7 @@ def test_triage_ticket_is_saved(db, stub_qdrant):
     """A login ticket resolves, calls reset_password, and is indexed."""
     ticket_text = "I cannot log in to my account"
     with patch.object(ChatOllama, "invoke", _fake_invoke):
-        result = process_ticket_text(db, ticket_text)
+        result = process_ticket_text(db, ticket_text, email=CALLER_EMAIL)
     assert result["ticket_type"] == "TRIAGE"
     row = db.query(Item).filter(Item.ticket_text == ticket_text).one()
     assert row.ticket_type == "TRIAGE"
@@ -107,7 +114,7 @@ def test_approved_refund_posts_and_resolves(db, stub_qdrant):
     """Staff approval posts the refund, resolves the row, and indexes it."""
     ticket_text = "I was debited twice"
     with patch.object(ChatOllama, "invoke", _fake_invoke):
-        pending = process_ticket_text(db, ticket_text)
+        pending = process_ticket_text(db, ticket_text, email=CALLER_EMAIL)
         result = approve_or_reject_refund(db, pending["id"], approved=True)
     assert result["status"] == "resolved"
     assert result["action_ok"] is True
@@ -122,7 +129,7 @@ def test_rejected_refund_routes_back_to_diagnosis(db, stub_qdrant):
     """A rejected refund is diagnosed and does not call post_refund."""
     ticket_text = "Please refund this duplicate invoice"
     with patch.object(ChatOllama, "invoke", _fake_invoke):
-        pending = process_ticket_text(db, ticket_text)
+        pending = process_ticket_text(db, ticket_text, email=CALLER_EMAIL)
         result = approve_or_reject_refund(db, pending["id"], approved=False)
     assert pending["status"] == "pending_approval"
     assert result.get("diagnosis")
@@ -148,7 +155,7 @@ def test_knowledge_base_appends_similar_tickets_before_diagnosis(db, stub_qdrant
         return _fake_invoke(self, prompt, **kwargs)
 
     with patch.object(ChatOllama, "invoke", capturing_invoke):
-        process_ticket_text(db, "I cannot log in to my account")
+        process_ticket_text(db, "I cannot log in to my account", email=CALLER_EMAIL)
 
     diagnosis_prompts = [prompt for prompt in captured if "root cause" in prompt.lower()]
     assert diagnosis_prompts
@@ -179,3 +186,46 @@ def test_qdrant_upsert_and_search_in_memory():
         qs._client = previous_client
         qs._force_hash = previous_force
         qs._vector_size = previous_size
+
+
+def _clear_graph_threads() -> None:
+    """Ticket ids restart in each sqlite database. Drop leftover checkpoints."""
+    graph.checkpointer.storage.clear()
+    graph.checkpointer.writes.clear()
+    graph.checkpointer.blobs.clear()
+
+
+def test_missing_email_asks_then_resumes(db, stub_qdrant):
+    """A missing email is a normal ask, and the reply continues the same thread."""
+    _clear_graph_threads()
+    ticket_text = "I was debited twice"
+    with patch.object(ChatOllama, "invoke", _fake_invoke):
+        asked = process_ticket_text(db, ticket_text)
+        assert asked["message"] == MISSING_EMAIL_MESSAGE
+        assert asked["summary"] == MISSING_EMAIL_MESSAGE
+        assert asked["status"] == "processing"
+        assert "pending_interrupt" not in asked
+        resumed = provide_ticket_email(db, asked["id"], CALLER_EMAIL)
+    assert resumed["status"] == "pending_approval"
+    assert resumed.get("pending_interrupt")
+    assert resumed["pending_interrupt"][0].get("type") != "missing_data"
+    row = db.query(Item).filter(Item.id == asked["id"]).one()
+    assert row.email == CALLER_EMAIL
+    assert row.status == "pending_approval"
+    stub_qdrant["upsert"].assert_not_called()
+
+
+def test_email_is_saved_before_a_later_node_fails(db, stub_qdrant):
+    """The resume write commits before diagnosis or billing runs."""
+    _clear_graph_threads()
+    with patch.object(ChatOllama, "invoke", _fake_invoke):
+        asked = process_ticket_text(db, "I cannot log in to my account")
+
+    def fail_later(self, prompt, **kwargs):
+        raise RuntimeError("later step failed")
+
+    with patch.object(ChatOllama, "invoke", fail_later):
+        with pytest.raises(RuntimeError, match="later step failed"):
+            provide_ticket_email(db, asked["id"], CALLER_EMAIL)
+    row = db.query(Item).filter(Item.id == asked["id"]).one()
+    assert row.email == CALLER_EMAIL

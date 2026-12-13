@@ -1,4 +1,4 @@
-"""Compiled ticket graph: supervisor, knowledge base, then triage or billing.
+"""Compiled ticket graph: email check, supervisor, knowledge base, then triage or billing.
 
 Rejected refunds set skip_billing and re-enter at diagnosis.
 Reflection may retry diagnosis, then the graph ends.
@@ -17,6 +17,7 @@ from agent.nodes import (
     refund_node,
     knowledge_base_node,
     refund_approval_node,
+    validate_email_node,
 )
 from agent.supervisor import supervisor_node
 from agent.state import TicketState, TicketType
@@ -49,6 +50,7 @@ def route_after_approval(state: TicketState) -> str:
 
 
 builder = StateGraph(TicketState)
+builder.add_node("validate_email", validate_email_node)
 builder.add_node("supervisor", supervisor_node)
 builder.add_node("knowledge_base", knowledge_base_node)
 builder.add_node("triage", triage_node)
@@ -63,7 +65,9 @@ builder.add_node("refund", refund_node)
 
 builder.add_node("messages_node", massages_node)
 
-builder.add_edge(START, "supervisor")
+# Missing email pauses here, before diagnosis or billing.
+builder.add_edge(START, "validate_email")
+builder.add_edge("validate_email", "supervisor")
 # Similar tickets are retrieved before the billing / triage split.
 builder.add_edge("supervisor", "knowledge_base")
 builder.add_conditional_edges(
@@ -98,7 +102,7 @@ graph = builder.compile(checkpointer=MemorySaver())
 if __name__ == "__main__":
     # Local smoke run. A billing ticket pauses on the refund interrupt.
     result = graph.invoke(
-        {"ticket_text": "I Was debited twice"},
+        {"ticket_text": "I Was debited twice", "email": "ada@example.com"},
         {"configurable": {"thread_id": "cli-1"}},
     )
     print(result)

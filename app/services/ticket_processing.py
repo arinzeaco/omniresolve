@@ -1,5 +1,7 @@
 """Run the ticket graph and persist an item."""
 
+from contextvars import ContextVar
+
 from fastapi import HTTPException, status
 from fastapi.encoders import jsonable_encoder
 from langchain_core.messages import AIMessage
@@ -10,8 +12,11 @@ from agent.graph import graph
 from agent.nodes import extract_amount, post_refund
 from agent.state import ACTION_MAX_LENGTH
 from app import crud
-from app.models.item import Item
+from app.models.item import Item, TicketStatus
 from app.services.qdrant_service import upsert_ticket
+
+# The request session, so validate_email_node can commit on this same database.
+_ticket_db: ContextVar[Session | None] = ContextVar("ticket_db", default=None)
 
 
 def _text(value: object, max_length: int) -> str | None:
@@ -61,17 +66,28 @@ def _is_interrupted(result: dict) -> bool:
     return bool(result.get("__interrupt__"))
 
 
-def _sync_item(db: Session, item: Item, result: dict, ticket_status: str) -> Item:
+def _sync_item(
+    db: Session, item: Item, result: dict, ticket_status: TicketStatus
+) -> Item:
     """Copy the graph fields the items row stores, set status, and commit."""
     ticket_type = _text(result.get("ticket_type"), 50)
     if ticket_type:
         item.ticket_type = ticket_type
-    item.category = _text(result.get("category"), 100)
-    item.diagnosis = _text(result.get("diagnosis"), 2000)
-    item.action = _text(result.get("action_taken"), ACTION_MAX_LENGTH)
-    messages = result.get("messages") or []
-    last = messages[-1] if messages else None
-    item.summary = _text(_message_content(last), 2000)
+    # Absent keys are left alone so an early email write cannot blank later fields.
+    if "category" in result:
+        item.category = _text(result.get("category"), 100)
+    if "diagnosis" in result:
+        item.diagnosis = _text(result.get("diagnosis"), 2000)
+    if "action_taken" in result:
+        item.action = _text(result.get("action_taken"), ACTION_MAX_LENGTH)
+    if "messages" in result:
+        messages = result.get("messages") or []
+        last = messages[-1] if messages else None
+        item.summary = _text(_message_content(last), 2000)
+    if "email" in result:
+        email = _text(result.get("email"), 255)
+        if email:
+            item.email = email
     item.status = ticket_status
     db.commit()
     db.refresh(item)
@@ -86,7 +102,7 @@ def _resolution_text(item: Item) -> str:
 
 def _index_resolved(item: Item) -> None:
     """Copy a resolved ticket into Qdrant. Other statuses are skipped."""
-    if (item.status or "").lower() != "resolved":
+    if item.status != TicketStatus.RESOLVED:
         return
     try:
         upsert_ticket(item.id, item.ticket_text, _resolution_text(item))
@@ -107,6 +123,7 @@ def _payload(item: Item, result: dict) -> dict:
             "diagnosis": item.diagnosis,
             "action": item.action,
             "summary": item.summary,
+            "email": item.email,
             "status": item.status,
             "timestamp": item.timestamp,
         }
@@ -114,26 +131,52 @@ def _payload(item: Item, result: dict) -> dict:
     return jsonable_encoder(payload)
 
 
-def process_ticket_text(db: Session, ticket_text: str) -> dict:
-    """Insert the ticket, run the graph, and store the outcome."""
-    item = crud.create_item(
-        db,
-        ticket_text=ticket_text,
-        ticket_type="PENDING",
-        status="processing",
-    )
-    # thread_id is the row id so approve-refund can resume this checkpoint.
-    config = {"configurable": {"thread_id": str(item.id)}}
-    result = graph.invoke(
-        {"ticket_text": ticket_text, "ticket_id": item.id},
-        config,
-    )
+def _invoke(db: Session, graph_input, config: dict):
+    """Run the graph with the request session visible to validate_email_node."""
+    token = _ticket_db.set(db)
+    try:
+        return graph.invoke(graph_input, config)
+    finally:
+        _ticket_db.reset(token)
 
+
+def _interrupt_values(result: dict) -> list:
+    values = []
+    for item in result.get("__interrupt__") or []:
+        values.append(getattr(item, "value", item))
+    return values
+
+
+def _missing_data(result: dict) -> dict | None:
+    """The email ask, when this pause is not the staff refund gate."""
+    for value in _interrupt_values(result):
+        if isinstance(value, dict) and value.get("type") == "missing_data":
+            return value
+    return None
+
+
+def _missing_email_response(db: Session, item: Item, result: dict, missing: dict) -> dict:
+    """Return the ask as a normal reply. Do not use the staff pending_interrupt path."""
+    message = str(missing.get("message") or "").strip()
+    visible = {key: value for key, value in result.items() if key != "__interrupt__"}
+    visible["messages"] = [AIMessage(content=message)]
+    item = _sync_item(db, item, visible, TicketStatus.PROCESSING)
+    payload = _payload(item, visible)
+    payload["message"] = message
+    payload.pop("pending_interrupt", None)
+    return payload
+
+
+def _finish(db: Session, item: Item, result: dict) -> dict:
+    """Persist a finished graph run, a refund pause, or an email ask."""
     if _is_interrupted(result):
+        missing = _missing_data(result)
+        if missing is not None:
+            return _missing_email_response(db, item, result, missing)
         # This pause is the billing refund gate, so a blank label is BILLING.
         if not result.get("ticket_type"):
             result = {**result, "ticket_type": "BILLING"}
-        item = _sync_item(db, item, result, "pending_approval")
+        item = _sync_item(db, item, result, TicketStatus.PENDING_APPROVAL)
         return _payload(item, result)
 
     ticket_type = _text(result.get("ticket_type"), 50)
@@ -148,13 +191,35 @@ def process_ticket_text(db: Session, ticket_text: str) -> dict:
         db,
         item,
         result,
-        "resolved" if result.get("action_ok") else "open",
+        TicketStatus.RESOLVED if result.get("action_ok") else TicketStatus.OPEN,
     )
     _index_resolved(item)
     return _payload(item, result)
 
 
-def approve_or_reject_refund(db: Session, ticket_id: int, approved: bool) -> dict:
+def process_ticket_text(db: Session, ticket_text: str, email: str | None = None) -> dict:
+    """Insert the ticket, run the graph, and store the outcome."""
+    item = crud.create_item(
+        db,
+        ticket_text=ticket_text,
+        ticket_type="PENDING",
+        status=TicketStatus.PROCESSING,
+    )
+    # thread_id is the row id so approve-refund can resume this checkpoint.
+    config = {"configurable": {"thread_id": str(item.id)}}
+    result = _invoke(
+        db,
+        {
+            "ticket_text": ticket_text,
+            "ticket_id": item.id,
+            "email": (email or "").strip(),
+        },
+        config,
+    )
+    return _finish(db, item, result)
+
+
+def approve_or_reject_refund(db: Session, ticket_id: int, approved: bool, amount_update: float| None = None) -> dict:
     """Resume a paused refund, or finish it when the checkpoint is gone."""
     item = crud.get_item(db, ticket_id)
     if item is None:
@@ -162,7 +227,7 @@ def approve_or_reject_refund(db: Session, ticket_id: int, approved: bool) -> dic
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Ticket not found",
         )
-    if (item.status or "").lower() != "pending_approval":
+    if item.status != TicketStatus.PENDING_APPROVAL:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Ticket is not awaiting refund approval",
@@ -172,10 +237,16 @@ def approve_or_reject_refund(db: Session, ticket_id: int, approved: bool) -> dic
     snapshot = graph.get_state(config)
     if snapshot.next:
         # Still waiting inside refund_approval.
-        result = graph.invoke(Command(resume={"approved": approved}), config)
+        resume_value = {"approved": approved}
+        if amount_update is not None:
+            resume_value["amount"] = amount_update
+        result = _invoke(db, Command(resume=resume_value), config)
     elif approved:
         # MemorySaver died with the process; post the refund without the graph.
-        amount = extract_amount(item.ticket_text)
+        if amount_update is not None:
+            amount = amount_update
+        else:
+            amount = extract_amount(item.ticket_text)
         tool_result = post_refund(ticket_id, amount)
         result = {
             "ticket_text": item.ticket_text,
@@ -194,25 +265,37 @@ def approve_or_reject_refund(db: Session, ticket_id: int, approved: bool) -> dic
         }
     else:
         # New thread so a rejection cannot resume the old billing interrupt.
-        result = graph.invoke(
+        result = _invoke(
+            db,
             {
                 "ticket_text": item.ticket_text,
                 "ticket_id": item.id,
+                "email": item.email or "",
                 "skip_billing": True,
                 "refund_approved": False,
             },
             {"configurable": {"thread_id": f"{ticket_id}-reject"}},
         )
 
-    if _is_interrupted(result):
-        item = _sync_item(db, item, result, "pending_approval")
-        return _payload(item, result)
+    return _finish(db, item, result)
 
-    item = _sync_item(
-        db,
-        item,
-        result,
-        "resolved" if result.get("action_ok") else "open",
-    )
-    _index_resolved(item)
-    return _payload(item, result)
+
+def provide_ticket_email(db: Session, ticket_id: int, email: str) -> dict:
+    """Resume the same thread with the caller's email."""
+    item = crud.get_item(db, ticket_id)
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found",
+        )
+    config = {"configurable": {"thread_id": str(ticket_id)}}
+    snapshot = graph.get_state(config)
+    pending = snapshot.interrupts
+    value = getattr(pending[0], "value", None) if pending else None
+    if not isinstance(value, dict) or value.get("type") != "missing_data":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ticket is not waiting for an email",
+        )
+    result = _invoke(db, Command(resume={"email": email}), config)
+    return _finish(db, item, result)

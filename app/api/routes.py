@@ -18,7 +18,7 @@ router = APIRouter(
 @router.post("/", status_code=status.HTTP_201_CREATED)
 def create_item(item: schemas.ItemCreate, db: Session = Depends(get_db)):
     """Staff intake. Same graph path as POST /tickets/."""
-    return process_ticket_text(db, item.ticket_text)
+    return process_ticket_text(db, item.ticket_text, item.email)
 
 
 @router.get("/", response_model=list[schemas.ItemResponse])

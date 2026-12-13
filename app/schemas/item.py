@@ -34,6 +34,7 @@ class ItemCreate(BaseModel):
         max_length=5000,
         examples=["I Was debited twice"],
     )
+    email: str | None = Field(default=None, max_length=255)
 
     @model_validator(mode="before")
     @classmethod
@@ -69,6 +70,7 @@ class ItemResponse(ItemBase):
     model_config = ConfigDict(from_attributes=True, extra="forbid")
 
     id: int
+    email: str | None = None
 
 
 class ItemSubmitResponse(ItemResponse):
@@ -78,4 +80,5 @@ class ItemSubmitResponse(ItemResponse):
 
     action_taken: str | None = None
     action_ok: bool | None = None
+    message: str | None = None
     messages: list = Field(default_factory=list)

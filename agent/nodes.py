@@ -2,6 +2,7 @@
 
 Tool calls are appended to TOOL_LOG and also returned as AIMessage text.
 post_refund runs only from refund_node, after staff approval.
+validate_email_node runs before diagnosis and billing and may ask for an email.
 """
 
 import re
@@ -26,6 +27,54 @@ AMOUNT_RE = re.compile(r"\$?\s*(\d+(?:\.\d{1,2})?)")
 
 # In-process log of tool calls. Tests read it; it is not persisted.
 TOOL_LOG: list[dict] = []
+
+
+MISSING_EMAIL_MESSAGE = (
+    "Thank you for your complaint. Could you please provide your email "
+    "address so we can follow up?"
+)
+
+
+def validate_email_node(state: TicketState) -> dict:
+    """Stop for an email before diagnosis or billing when the payload has none.
+
+    On resume the address is written to the ticket row before this node returns,
+    so a later failure still leaves it stored.
+    """
+    email = (state.email or "").strip()
+    if email:
+        return {"email": email}
+
+    while not email:
+        resumed = interrupt(
+            {
+                "type": "missing_data",
+                "field": "email",
+                "message": MISSING_EMAIL_MESSAGE,
+            }
+        )
+        if isinstance(resumed, dict):
+            email = str(resumed.get("email") or "").strip()
+        else:
+            email = str(resumed or "").strip()
+
+    # Lazy import: ticket processing loads the graph, and the graph loads this module.
+    from app.services.ticket_processing import _sync_item, _ticket_db
+
+    db = _ticket_db.get()
+    if db is not None and state.ticket_id is not None:
+        from app import crud
+        from app.models.item import TicketStatus
+
+        item = crud.get_item(db, int(state.ticket_id))
+        if item is not None:
+            current = (
+                item.status
+                if isinstance(item.status, TicketStatus)
+                else TicketStatus.PROCESSING
+            )
+            _sync_item(db, item, {"email": email}, current)
+    return {"email": email}
 
 
 def extract_email(text: str) -> str:
@@ -266,8 +315,10 @@ def refund_approval_node(state: TicketState) -> dict:
     )
     if isinstance(decision, dict):
         approved = bool(decision.get("approved"))
+        amount = decision.get("amount") or amount
     else:
         approved = bool(decision)
+
     verdict = "approved" if approved else "rejected"
     return {
         "refund_approved": approved,
