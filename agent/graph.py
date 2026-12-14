@@ -4,8 +4,10 @@ Rejected refunds set skip_billing and re-enter at diagnosis.
 Reflection may retry diagnosis, then the graph ends.
 """
 
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import StateGraph, START, END
+
+from app.core.config import settings
 
 from agent.nodes import (
     triage_node,
@@ -96,8 +98,12 @@ builder.add_edge("messages_node", END)
 
 
 
-# Checkpoints live in memory. thread_id is the ticket id so approval can resume.
-graph = builder.compile(checkpointer=MemorySaver())
+# from_conn_string is a context manager. Hold it so the connection stays open.
+_checkpointer = PostgresSaver.from_conn_string(settings.database_url)
+checkpointer = _checkpointer.__enter__()
+checkpointer.setup()
+# Checkpoints live in Postgres. thread_id is the ticket id so approval can resume.
+graph = builder.compile(checkpointer=checkpointer)
 
 if __name__ == "__main__":
     # Local smoke run. A billing ticket pauses on the refund interrupt.

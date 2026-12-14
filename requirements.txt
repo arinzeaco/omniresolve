@@ -6,6 +6,7 @@ sqlalchemy
 pydantic-settings
 psycopg2-binary
 langgraph
+langgraph-checkpoint-postgres
 langchain-core
 langchain-ollama
 qdrant-client

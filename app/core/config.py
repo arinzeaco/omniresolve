@@ -3,7 +3,7 @@
 Values can be overridden with environment variables or a .env file
 in the project root. Example:
 
-    DATABASE_URL=postgresql://postgres:postgres@localhost:5432/omniresolve
+    DATABASE_URL=postgresql://mac@localhost:5432/omniresolve
     QDRANT_URL=http://localhost:6333
     SECRET_KEY=use-a-long-random-string
     FIRST_SUPERUSER=admin@example.com
@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "FastAPI Learning API"
-    database_url: str = "postgresql://postgres:postgres@localhost:5432/omniresolve"
+    database_url: str = "postgresql://mac@localhost:5432/omniresolve"
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "resolved_tickets"
     embedding_model: str = "all-MiniLM-L6-v2"

@@ -189,15 +189,22 @@ def test_qdrant_upsert_and_search_in_memory():
 
 
 def _clear_graph_threads() -> None:
-    """Ticket ids restart in each sqlite database. Drop leftover checkpoints."""
-    graph.checkpointer.storage.clear()
-    graph.checkpointer.writes.clear()
-    graph.checkpointer.blobs.clear()
+    """Ticket ids restart in each sqlite database. Drop leftover Postgres checkpoints."""
+    with graph.checkpointer._cursor() as cur:
+        cur.execute("DELETE FROM checkpoint_writes")
+        cur.execute("DELETE FROM checkpoint_blobs")
+        cur.execute("DELETE FROM checkpoints")
+
+
+@pytest.fixture(autouse=True)
+def clear_graph_threads():
+    """Postgres checkpoints survive the process, so each test starts clean."""
+    _clear_graph_threads()
+    yield
 
 
 def test_missing_email_asks_then_resumes(db, stub_qdrant):
     """A missing email is a normal ask, and the reply continues the same thread."""
-    _clear_graph_threads()
     ticket_text = "I was debited twice"
     with patch.object(ChatOllama, "invoke", _fake_invoke):
         asked = process_ticket_text(db, ticket_text)
@@ -217,7 +224,6 @@ def test_missing_email_asks_then_resumes(db, stub_qdrant):
 
 def test_email_is_saved_before_a_later_node_fails(db, stub_qdrant):
     """The resume write commits before diagnosis or billing runs."""
-    _clear_graph_threads()
     with patch.object(ChatOllama, "invoke", _fake_invoke):
         asked = process_ticket_text(db, "I cannot log in to my account")
 

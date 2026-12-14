@@ -117,7 +117,7 @@ omniresolve/
 **`.env`**  
 Loaded by `app/core/config.py`. Current keys:
 
-- `DATABASE_URL=postgresql://postgres:postgres@localhost:5432/omniresolve`
+- `DATABASE_URL=postgresql://mac@localhost:5432/omniresolve`
 - `QDRANT_URL=http://localhost:6333`
 - `SECRET_KEY`, `FIRST_SUPERUSER`, `FIRST_SUPERUSER_PASSWORD`
 

@@ -242,7 +242,7 @@ def approve_or_reject_refund(db: Session, ticket_id: int, approved: bool, amount
             resume_value["amount"] = amount_update
         result = _invoke(db, Command(resume=resume_value), config)
     elif approved:
-        # MemorySaver died with the process; post the refund without the graph.
+        # Checkpoint is gone; post the refund without the graph.
         if amount_update is not None:
             amount = amount_update
         else:
