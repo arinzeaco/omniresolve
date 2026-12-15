@@ -143,7 +143,8 @@ def _hash_embed(text: str, size: int = DEFAULT_VECTOR_SIZE) -> list[float]:
     return [v / norm for v in values]
 
 
-def upsert_ticket(ticket_id: int, ticket_text: str, resolution: str) -> None:
+def upsert_ticket(ticket_id: int, ticket_text: str, resolution: str, rating: float = 1.0,
+                  reopen_count: int = 0,last_relapse: str | None = None) -> None:
     """Embed a resolved ticket and upsert it into Qdrant."""
     client = get_client()
     ensure_collection(client)
@@ -154,6 +155,9 @@ def upsert_ticket(ticket_id: int, ticket_text: str, resolution: str) -> None:
             "ticket_id": int(ticket_id),
             "ticket_text": ticket_text,
             "resolution": resolution,
+            "rating": rating,
+            "reopen_count": reopen_count,
+            "last_relapse": last_relapse
         },
     )
     client.upsert(collection_name=settings.qdrant_collection, points=[point])
@@ -188,8 +192,26 @@ def search_similar(
                 "ticket_text": payload.get("ticket_text", ""),
                 "resolution": payload.get("resolution", ""),
                 "score": getattr(hit, "score", None),
+                "rating": payload.get("rating",1.0),
+                "reopen_count": payload.get("reopen_count",0),
+                "last_relapse": payload.get("last_relapse",None)
             }
         )
         if len(results) >= top_k:
             break
     return results
+
+def update_ticket_score(ticket_id: int, rating: float, reopen_count: int, last_relapse: str | None) -> None:
+    """Update the success fields on an existing Qdrant point."""
+    from datetime import datetime
+
+    client = get_client()
+    client.set_payload(
+        collection_name=settings.qdrant_collection,
+        payload={
+            "rating": rating,
+            "reopen_count": reopen_count,
+            "last_relapse": last_relapse or datetime.utcnow().isoformat(),
+        },
+        points=[ticket_id],
+    )

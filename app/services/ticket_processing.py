@@ -13,7 +13,7 @@ from agent.nodes import extract_amount, post_refund
 from agent.state import ACTION_MAX_LENGTH
 from app import crud
 from app.models.item import Item, TicketStatus
-from app.services.qdrant_service import upsert_ticket
+from app.services.qdrant_service import upsert_ticket, search_similar, update_ticket_score
 
 # The request session, so validate_email_node can commit on this same database.
 _ticket_db: ContextVar[Session | None] = ContextVar("ticket_db", default=None)
@@ -105,9 +105,30 @@ def _index_resolved(item: Item) -> None:
     if item.status != TicketStatus.RESOLVED:
         return
     try:
+        hits = search_similar(
+            item.ticket_text,
+            top_k=3,
+            exclude_ticket_id=item.id,
+        )
+        for hit in hits:
+            # Downgrade only if staff confirmed repeat OR customer gave low CSAT
+            should_downgrade = (
+                    hit.get("score", 0) > 0.85
+                    and (
+                            item.staff_confirmed_repeat
+                            or (item.csat_score is not None and item.csat_score <= 2)
+                    )
+            )
+            if should_downgrade:
+                update_ticket_score(
+                    ticket_id=hit["ticket_id"],
+                    rating=max(0.0, hit.get("rating", 1.0) - 0.2),
+                    reopen_count=hit.get("reopen_count", 0) + 1,
+                    last_relapse=None,
+                )
+
         upsert_ticket(item.id, item.ticket_text, _resolution_text(item))
     except Exception:
-        # Ticket is already in Postgres; vector index is best-effort.
         pass
 
 

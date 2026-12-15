@@ -3,7 +3,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Enum, Integer, String, Text
+from sqlalchemy import Column, DateTime, Enum, Integer, String, Text, Boolean
 
 from app.db.base import Base
 
@@ -30,6 +30,8 @@ class Item(Base):
     action = Column(Text, nullable=True)
     summary = Column(Text, nullable=True)
     email = Column(String(255), nullable=True)
+    staff_confirmed_repeat = Column(Boolean, default=False, nullable=True)
+    csat_score = Column(Integer, nullable=True)  # 1–5, null until customer rates
     # ORM enum only. Names are stored as strings; there is no CHECK constraint.
     status = Column(
         Enum(
