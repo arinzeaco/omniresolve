@@ -8,6 +8,13 @@ Routers use these classes so FastAPI can:
 
 from app.schemas.auth import LoginRequest, Token
 from app.schemas.company import ChatRequest, CompanyRegister, CompanyRegisterResponse
+from app.schemas.document import (
+    DocumentResponse,
+    WidgetChatRequest,
+    WidgetChatResponse,
+    WidgetKeyCreated,
+    WidgetKeyStatus,
+)
 from app.schemas.item import ItemCreate, ItemResponse, ItemSubmitResponse, ItemUpdate
 from app.schemas.user import UserCreate, UserResponse, UserUpdate
 
@@ -15,6 +22,7 @@ __all__ = [
     "ChatRequest",
     "CompanyRegister",
     "CompanyRegisterResponse",
+    "DocumentResponse",
     "ItemCreate",
     "ItemResponse",
     "ItemSubmitResponse",
@@ -24,4 +32,8 @@ __all__ = [
     "UserCreate",
     "UserResponse",
     "UserUpdate",
+    "WidgetChatRequest",
+    "WidgetChatResponse",
+    "WidgetKeyCreated",
+    "WidgetKeyStatus",
 ]

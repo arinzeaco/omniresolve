@@ -10,6 +10,15 @@ from app.crud.companies import (
     get_company_by_name,
     register_company,
 )
+from app.crud.documents import (
+    create_document,
+    get_document_for_owner,
+    list_documents,
+    list_widget_documents,
+    next_version,
+    publish_document,
+    unpublish_document,
+)
 from app.crud.item import (
     create_item,
     delete_item,
@@ -31,10 +40,16 @@ from app.crud.users import (
     invite_staff,
     update_user,
 )
+from app.crud.widget_keys import (
+    get_widget_key_for_owner,
+    owner_for_widget_key,
+    regenerate_widget_key,
+)
 
 __all__ = [
     "authenticate_user",
     "create_company",
+    "create_document",
     "create_item",
     "create_user",
     "delete_item",
@@ -42,6 +57,7 @@ __all__ = [
     "get_company",
     "get_company_by_api_key",
     "get_company_by_name",
+    "get_document_for_owner",
     "get_company_user",
     "get_company_users",
     "get_item_for_company",
@@ -50,9 +66,17 @@ __all__ = [
     "get_items_for_user",
     "get_user",
     "get_user_by_email",
+    "get_widget_key_for_owner",
     "get_users",
     "invite_staff",
+    "list_documents",
+    "list_widget_documents",
+    "next_version",
+    "owner_for_widget_key",
+    "publish_document",
+    "regenerate_widget_key",
     "register_company",
+    "unpublish_document",
     "update_item",
     "update_user",
 ]

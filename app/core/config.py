@@ -27,6 +27,15 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://mac@localhost:5432/omniresolve"
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "resolved_tickets"
+    qdrant_documents_collection: str = "document_chunks"
+    document_storage_dir: str = "storage/documents"
+    r2_account_id: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_bucket: str = ""
+    r2_endpoint: str = ""
+    faq_score_threshold: float = 0.72
+    excerpt_score_threshold: float = 0.45
     embedding_model: str = "all-MiniLM-L6-v2"
     ollama_embed_model: str = "nomic-embed-text"
     openai_api_key: str = ""

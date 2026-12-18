@@ -7,12 +7,14 @@ from app import crud, schemas
 from app.api.auth import router as auth_router
 from app.api.chat import router as chat_router
 from app.api.companies import router as company_router
+from app.api.documents import router as document_router
 from app.api.routes import router as item_router
 from app.api.tickets import router as ticket_router
+from app.api.widget import router as widget_router
 from app.core.config import settings
 from app.db.base import Base
 from app.db.session import SessionLocal, engine
-from app.models import Company, Item, User  # noqa: F401 — register tables on Base.metadata
+from app.models import Company, Document, Item, User, WidgetKey  # noqa: F401 — register tables on Base.metadata
 from app.services.qdrant_service import ensure_collection
 
 # Import-time create_all: a down database fails the process before it serves.
@@ -28,6 +30,24 @@ def _add_column(table: str, column: str, ddl: str) -> None:
         conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {ddl}"))
 
 
+def _clear_plaintext_user_keys() -> None:
+    """Drop leftover plain widget keys. New keys live only as hashes."""
+    columns = {item["name"] for item in inspect(engine).get_columns("users")}
+    if "api_key" not in columns:
+        return
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE users SET api_key = NULL WHERE api_key IS NOT NULL"))
+
+
+def _add_unique_index(table: str, name: str, column: str) -> None:
+    """Add a unique index when this database was created before the column existed."""
+    existing = {item["name"] for item in inspect(engine).get_indexes(table)}
+    if name in existing:
+        return
+    with engine.begin() as conn:
+        conn.execute(text(f"CREATE UNIQUE INDEX {name} ON {table} ({column})"))
+
+
 def _add_check(table: str, name: str, expression: str) -> None:
     """Add a check constraint when this database was created before it existed."""
     existing = {item["name"] for item in inspect(engine).get_check_constraints(table)}
@@ -40,6 +60,7 @@ def _add_check(table: str, name: str, expression: str) -> None:
 if "users" in inspect(engine).get_table_names():
     _add_column("users", "company_id", "company_id INTEGER")
     _add_column("users", "role", "role VARCHAR(20) NOT NULL DEFAULT 'staff'")
+    _clear_plaintext_user_keys()
 if "items" in inspect(engine).get_table_names():
     _add_column("items", "company_id", "company_id INTEGER")
     _add_column("items", "user_id", "user_id INTEGER")
@@ -102,5 +123,7 @@ app = FastAPI(title="OmniResolve")
 app.include_router(auth_router)
 app.include_router(company_router)
 app.include_router(chat_router)
+app.include_router(document_router)
+app.include_router(widget_router)
 app.include_router(ticket_router)
 app.include_router(item_router)
