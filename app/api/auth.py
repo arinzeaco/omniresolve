@@ -1,4 +1,4 @@
-"""Staff login. No public registration — management side only."""
+"""Staff login. New companies register at POST /companies/register."""
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -22,7 +22,13 @@ def login(payload: schemas.LoginRequest, db: Session = Depends(get_db)):
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return schemas.Token(access_token=create_access_token(str(user.id)))
+    company = crud.get_company(db, user.company_id) if user.company_id else None
+    return schemas.Token(
+        access_token=create_access_token(str(user.id)),
+        company_id=user.company_id,
+        api_key=company.api_key if company else None,
+        role=user.role,
+    )
 
 
 @router.get("/me", response_model=schemas.UserResponse)

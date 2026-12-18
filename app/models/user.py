@@ -1,12 +1,12 @@
-"""User table — staff accounts (management side only)."""
+"""User table — company accounts, admin or staff."""
 
-from sqlalchemy import Boolean, Column, Integer, String
+from sqlalchemy import Boolean, Column, ForeignKey, Integer, String
 
 from app.db.base import Base
 
 
 class User(Base):
-    """Staff account. The API response never includes hashed_password."""
+    """Company account. The API response never includes hashed_password."""
 
     __tablename__ = "users"
 
@@ -14,3 +14,5 @@ class User(Base):
     email = Column(String(255), unique=True, index=True, nullable=False)
     hashed_password = Column(String, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    company_id = Column(Integer, ForeignKey("companies.id"), nullable=True, index=True)
+    role = Column(String(20), default="staff", nullable=False)  # "admin" or "staff"

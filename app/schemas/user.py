@@ -30,3 +30,5 @@ class UserResponse(BaseModel):
     id: int
     email: str
     is_active: bool
+    company_id: int | None = None
+    role: str = "staff"

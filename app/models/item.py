@@ -3,7 +3,17 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Enum, Integer, String, Text, Boolean
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
 
 from app.db.base import Base
 
@@ -21,6 +31,14 @@ class Item(Base):
     """Support ticket row. `action` stores the graph field action_taken."""
 
     __tablename__ = "items"
+    # A ticket is owned by one company or one person, never both and never neither.
+    __table_args__ = (
+        CheckConstraint(
+            "(company_id IS NOT NULL AND user_id IS NULL) OR "
+            "(company_id IS NULL AND user_id IS NOT NULL)",
+            name="ck_items_one_owner",
+        ),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     ticket_text = Column(Text, nullable=False)
@@ -30,6 +48,8 @@ class Item(Base):
     action = Column(Text, nullable=True)
     summary = Column(Text, nullable=True)
     email = Column(String(255), nullable=True)
+    company_id = Column(Integer, ForeignKey("companies.id"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     staff_confirmed_repeat = Column(Boolean, default=False, nullable=True)
     csat_score = Column(Integer, nullable=True)  # 1–5, null until customer rates
     # ORM enum only. Names are stored as strings; there is no CHECK constraint.

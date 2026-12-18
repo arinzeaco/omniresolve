@@ -1,11 +1,11 @@
-"""Public customer ticket intake and listing."""
+"""Personal ticket routes, plus company staff actions for refunds and repeats."""
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app import crud, schemas
-from app.api.deps import get_current_user, limit_tickets
+from app.api.deps import get_current_user, get_optional_user, limit_tickets
 from app.models.user import User
 from app.services.ticket_processing import (
     approve_or_reject_refund,
@@ -25,19 +25,34 @@ class RefundApprovalRequest(BaseModel):
 
 
 class EmailReply(BaseModel):
-    """Body for POST /tickets/{id}/email."""
+    """Body for POST /tickets/{id}/email. api_key selects a company widget."""
 
     email: str
+    api_key: str | None = None
+
+
+def _require_personal(current_user: User) -> int:
+    """Personal routes use the caller's user id. A company account is 403."""
+    if current_user.company_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Personal account required",
+        )
+    return current_user.id
+
 
 @router.post("/{ticket_id}/mark-repeat")
 def mark_as_repeat(
-        ticket_id: int,
-        db: Session = Depends(get_db),
-        current_user: User = Depends(get_current_user),
+    ticket_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    item = crud.get_item(db, ticket_id)
+    """Staff of this company mark the ticket as a repeat."""
+    if current_user.company_id is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No company")
+    item = crud.get_item_for_company(db, ticket_id, current_user.company_id)
     if item is None:
-        raise HTTPException(status_code=404, detail="Ticket not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
     item.staff_confirmed_repeat = True
     db.commit()
     return {"status": "marked as repeat"}
@@ -49,29 +64,58 @@ def mark_as_repeat(
     response_model=schemas.ItemSubmitResponse,
     dependencies=[Depends(limit_tickets)],
 )
-def submit_ticket(item: schemas.ItemCreate, db: Session = Depends(get_db)):
-    """Public intake. `limit_tickets` enforces the IP window before the graph runs."""
-    return process_ticket_text(db, item.ticket_text, item.email)
+def submit_ticket(
+    item: schemas.ItemCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Personal intake. `limit_tickets` enforces the IP window before the graph runs."""
+    user_id = _require_personal(current_user)
+    return process_ticket_text(db, item.ticket_text, item.email, user_id=user_id)
 
 
 @router.get("/", response_model=list[schemas.ItemResponse])
 def list_tickets(
-        skip: int = Query(0, ge=0),
-        limit: int = Query(10, ge=1, le=100),
-        db: Session = Depends(get_db),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Public page of tickets, newest first."""
-    return crud.get_items(db, skip=skip, limit=limit)
+    """This person's tickets, newest first."""
+    user_id = _require_personal(current_user)
+    return crud.get_items_for_user(db, user_id, skip=skip, limit=limit)
 
 
 @router.post("/{ticket_id}/email", response_model=schemas.ItemSubmitResponse)
 def reply_with_email(
-        ticket_id: int,
-        body: EmailReply,
-        db: Session = Depends(get_db),
+    ticket_id: int,
+    body: EmailReply,
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ):
-    """Resume the ticket thread with the caller's email address."""
-    return provide_ticket_email(db, ticket_id, body.email)
+    """Resume a ticket that is waiting for an email.
+
+    A personal account uses its user id. A company widget uses its api_key.
+    """
+    api_key = x_api_key or body.api_key
+    if api_key:
+        company = crud.get_company_by_api_key(db, api_key)
+        if company is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid api_key",
+            )
+        item = crud.get_item_for_company(db, ticket_id, company.id)
+        if item is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+        return provide_ticket_email(db, ticket_id, body.email, company_id=company.id)
+    if current_user is None or current_user.company_id is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tenant")
+    item = crud.get_item_for_user(db, ticket_id, current_user.id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    return provide_ticket_email(db, ticket_id, body.email, user_id=current_user.id)
 
 
 @router.post("/{ticket_id}/approve-refund", response_model=schemas.ItemSubmitResponse)
@@ -82,14 +126,29 @@ def approve_refund(
         current_user: User = Depends(get_current_user)
 ):
     """Staff approval gate: post the refund or send the ticket back to diagnosis."""
-    _ = current_user
-    return approve_or_reject_refund(db, ticket_id, body.approved, body.amount)
+    if current_user.company_id is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No company")
+    item = crud.get_item_for_company(db, ticket_id, current_user.company_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    return approve_or_reject_refund(
+        db,
+        ticket_id,
+        body.approved,
+        body.amount,
+        company_id=current_user.company_id,
+    )
 
 
 @router.get("/{ticket_id}", response_model=schemas.ItemResponse)
-def read_ticket(ticket_id: int, db: Session = Depends(get_db)):
-    """Public read of one ticket. Missing ids are 404."""
-    db_item = crud.get_item(db, ticket_id)
+def read_ticket(
+    ticket_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """One ticket owned by this person. Missing ids are 404."""
+    user_id = _require_personal(current_user)
+    db_item = crud.get_item_for_user(db, ticket_id, user_id)
     if db_item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
     return db_item

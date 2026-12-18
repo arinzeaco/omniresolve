@@ -23,3 +23,6 @@ class Token(BaseModel):
 
     access_token: str
     token_type: str = "bearer"
+    company_id: int | None = None
+    api_key: str | None = None
+    role: str | None = None

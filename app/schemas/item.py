@@ -71,6 +71,8 @@ class ItemResponse(ItemBase):
 
     id: int
     email: str | None = None
+    company_id: int | None = None
+    user_id: int | None = None
 
 
 class ItemSubmitResponse(ItemResponse):

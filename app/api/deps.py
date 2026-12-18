@@ -47,3 +47,23 @@ def get_current_user(
     if user is None or not user.is_active:
         raise credentials_exception
     return user
+
+
+def get_optional_user(
+    creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User | None:
+    """The Bearer user when a token is sent. A missing header stays anonymous."""
+    if creds is None or not creds.credentials:
+        return None
+    return get_current_user(creds, db)
+
+
+def get_current_admin(current_user: User = Depends(get_current_user)) -> User:
+    """Company admin. Staff tokens are 403."""
+    if current_user.role != "admin" or current_user.company_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin only",
+        )
+    return current_user

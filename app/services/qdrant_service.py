@@ -7,7 +7,14 @@ import logging
 import math
 
 from qdrant_client import QdrantClient
-from qdrant_client.http.models import Distance, PointStruct, VectorParams
+from qdrant_client.http.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    MatchValue,
+    PointStruct,
+    VectorParams,
+)
 
 from app.core.config import settings
 
@@ -143,8 +150,15 @@ def _hash_embed(text: str, size: int = DEFAULT_VECTOR_SIZE) -> list[float]:
     return [v / norm for v in values]
 
 
-def upsert_ticket(ticket_id: int, ticket_text: str, resolution: str, rating: float = 1.0,
-                  reopen_count: int = 0,last_relapse: str | None = None) -> None:
+def upsert_ticket(
+    ticket_id: int,
+    ticket_text: str,
+    resolution: str,
+    rating: float = 1.0,
+    reopen_count: int = 0,
+    last_relapse: str | None = None,
+    company_id: int | None = None,
+) -> None:
     """Embed a resolved ticket and upsert it into Qdrant."""
     client = get_client()
     ensure_collection(client)
@@ -157,7 +171,8 @@ def upsert_ticket(ticket_id: int, ticket_text: str, resolution: str, rating: flo
             "resolution": resolution,
             "rating": rating,
             "reopen_count": reopen_count,
-            "last_relapse": last_relapse
+            "last_relapse": last_relapse,
+            "company_id": company_id,
         },
     )
     client.upsert(collection_name=settings.qdrant_collection, points=[point])
@@ -167,14 +182,27 @@ def search_similar(
     ticket_text: str,
     top_k: int = 3,
     exclude_ticket_id: int | None = None,
+    company_id: int | None = None,
 ) -> list[dict]:
     """Return the top similar resolved tickets with payload fields."""
     client = get_client()
     ensure_collection(client)
     vector = embed_text(ticket_text)
+    query_filter = None
+    if company_id is not None:
+        # Same ranking. Only this company's points are candidates.
+        query_filter = Filter(
+            must=[
+                FieldCondition(
+                    key="company_id",
+                    match=MatchValue(value=int(company_id)),
+                )
+            ]
+        )
     response = client.query_points(
         collection_name=settings.qdrant_collection,
         query=vector,
+        query_filter=query_filter,
         # Ask for one extra hit so dropping the current ticket still leaves top_k.
         limit=top_k + (1 if exclude_ticket_id is not None else 0),
         with_payload=True,

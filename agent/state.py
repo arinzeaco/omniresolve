@@ -111,6 +111,8 @@ class TicketState(BaseModel):
     kb_context: str = ""
     ticket_id: int | None = None
     email: str = ""
+    company_id: int | None = None
+    user_id: int | None = None
     refund_amount: float | None = None
     refund_approved: bool = False
     skip_billing: bool = False

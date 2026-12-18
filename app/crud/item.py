@@ -6,15 +6,51 @@ from app.models.item import Item
 from app.schemas.item import ItemUpdate
 
 
-def get_item(db: Session, item_id: int) -> Item | None:
-    """Return one item, or None when the id is missing."""
-    return db.query(Item).filter(Item.id == item_id).first()
-
-
-def get_items(db: Session, skip: int = 0, limit: int = 10) -> list[Item]:
-    """Page of items, newest first."""
+def get_item_for_company(db: Session, item_id: int, company_id: int) -> Item | None:
+    """One ticket owned by this company, or None."""
     return (
         db.query(Item)
+        .filter(Item.id == item_id, Item.company_id == company_id)
+        .first()
+    )
+
+
+def get_item_for_user(db: Session, item_id: int, user_id: int) -> Item | None:
+    """One ticket owned by this person, or None."""
+    return (
+        db.query(Item)
+        .filter(Item.id == item_id, Item.user_id == user_id)
+        .first()
+    )
+
+
+def get_items_for_company(
+    db: Session,
+    company_id: int,
+    skip: int = 0,
+    limit: int = 10,
+) -> list[Item]:
+    """This company's tickets, newest first."""
+    return (
+        db.query(Item)
+        .filter(Item.company_id == company_id)
+        .order_by(Item.id.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+def get_items_for_user(
+    db: Session,
+    user_id: int,
+    skip: int = 0,
+    limit: int = 10,
+) -> list[Item]:
+    """This person's tickets, newest first."""
+    return (
+        db.query(Item)
+        .filter(Item.user_id == user_id)
         .order_by(Item.id.desc())
         .offset(skip)
         .limit(limit)

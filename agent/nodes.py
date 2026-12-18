@@ -66,7 +66,12 @@ def validate_email_node(state: TicketState) -> dict:
         from app import crud
         from app.models.item import TicketStatus
 
-        item = crud.get_item(db, int(state.ticket_id))
+        if state.company_id is not None:
+            item = crud.get_item_for_company(db, int(state.ticket_id), state.company_id)
+        elif state.user_id is not None:
+            item = crud.get_item_for_user(db, int(state.ticket_id), state.user_id)
+        else:
+            item = None
         if item is not None:
             current = (
                 item.status
@@ -119,6 +124,7 @@ def _search_similar(
     ticket_text: str,
     top_k: int = 3,
     exclude_ticket_id: int | None = None,
+    company_id: int | None = None,
 ):
     """Look up similar tickets.
 
@@ -131,6 +137,7 @@ def _search_similar(
         ticket_text,
         top_k=top_k,
         exclude_ticket_id=exclude_ticket_id,
+        company_id=company_id,
     )
 
 
@@ -146,6 +153,7 @@ def knowledge_base_node(state: TicketState) -> dict:
             state.ticket_text,
             top_k=3,
             exclude_ticket_id=state.ticket_id,
+            company_id=state.company_id,
         )
     except Exception:
         # A down vector store must not block diagnosis or billing.

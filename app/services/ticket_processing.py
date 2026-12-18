@@ -109,26 +109,40 @@ def _index_resolved(item: Item) -> None:
             item.ticket_text,
             top_k=3,
             exclude_ticket_id=item.id,
+            company_id=item.company_id,
         )
-        for hit in hits:
-            # Downgrade only if staff confirmed repeat OR customer gave low CSAT
-            should_downgrade = (
-                    hit.get("score", 0) > 0.85
-                    and (
-                            item.staff_confirmed_repeat
-                            or (item.csat_score is not None and item.csat_score <= 2)
-                    )
-            )
-            if should_downgrade:
-                update_ticket_score(
-                    ticket_id=hit["ticket_id"],
-                    rating=max(0.0, hit.get("rating", 1.0) - 0.2),
-                    reopen_count=hit.get("reopen_count", 0) + 1,
-                    last_relapse=None,
-                )
-
-        upsert_ticket(item.id, item.ticket_text, _resolution_text(item))
     except Exception:
+        # A search failure must not skip storing this resolution.
+        hits = []
+    for hit in hits:
+        # Downgrade only if staff confirmed repeat OR customer gave low CSAT.
+        should_downgrade = (
+            hit.get("score", 0) > 0.85
+            and (
+                item.staff_confirmed_repeat
+                or (item.csat_score is not None and item.csat_score <= 2)
+            )
+        )
+        if not should_downgrade:
+            continue
+        try:
+            update_ticket_score(
+                ticket_id=hit["ticket_id"],
+                rating=max(0.0, hit.get("rating", 1.0) - 0.2),
+                reopen_count=hit.get("reopen_count", 0) + 1,
+                last_relapse=None,
+            )
+        except Exception:
+            continue
+    try:
+        upsert_ticket(
+            item.id,
+            item.ticket_text,
+            _resolution_text(item),
+            company_id=item.company_id,
+        )
+    except Exception:
+        # Ticket is already in Postgres; vector index is best-effort.
         pass
 
 
@@ -145,6 +159,8 @@ def _payload(item: Item, result: dict) -> dict:
             "action": item.action,
             "summary": item.summary,
             "email": item.email,
+            "company_id": item.company_id,
+            "user_id": item.user_id,
             "status": item.status,
             "timestamp": item.timestamp,
         }
@@ -218,13 +234,27 @@ def _finish(db: Session, item: Item, result: dict) -> dict:
     return _payload(item, result)
 
 
-def process_ticket_text(db: Session, ticket_text: str, email: str | None = None) -> dict:
+def process_ticket_text(
+    db: Session,
+    ticket_text: str,
+    email: str | None = None,
+    company_id: int | None = None,
+    user_id: int | None = None,
+) -> dict:
     """Insert the ticket, run the graph, and store the outcome."""
+    # The row check requires exactly one owner. Reject the other shapes here.
+    if (company_id is None) == (user_id is None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ticket must belong to one company or one user",
+        )
     item = crud.create_item(
         db,
         ticket_text=ticket_text,
         ticket_type="PENDING",
         status=TicketStatus.PROCESSING,
+        company_id=company_id,
+        user_id=user_id,
     )
     # thread_id is the row id so approve-refund can resume this checkpoint.
     config = {"configurable": {"thread_id": str(item.id)}}
@@ -234,20 +264,43 @@ def process_ticket_text(db: Session, ticket_text: str, email: str | None = None)
             "ticket_text": ticket_text,
             "ticket_id": item.id,
             "email": (email or "").strip(),
+            "company_id": company_id,
+            "user_id": user_id,
         },
         config,
     )
     return _finish(db, item, result)
 
 
-def approve_or_reject_refund(db: Session, ticket_id: int, approved: bool, amount_update: float| None = None) -> dict:
-    """Resume a paused refund, or finish it when the checkpoint is gone."""
-    item = crud.get_item(db, ticket_id)
+def _owned_item(
+    db: Session,
+    ticket_id: int,
+    company_id: int | None,
+    user_id: int | None,
+) -> Item:
+    """Load one ticket for the tenant the caller already named."""
+    if company_id is not None and user_id is None:
+        item = crud.get_item_for_company(db, ticket_id, company_id)
+    elif user_id is not None and company_id is None:
+        item = crud.get_item_for_user(db, ticket_id, user_id)
+    else:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tenant")
     if item is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Ticket not found",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    return item
+
+
+def approve_or_reject_refund(
+    db: Session,
+    ticket_id: int,
+    approved: bool,
+    amount_update: float | None = None,
+    *,
+    company_id: int | None = None,
+    user_id: int | None = None,
+) -> dict:
+    """Resume a paused refund, or finish it when the checkpoint is gone."""
+    item = _owned_item(db, ticket_id, company_id, user_id)
     if item.status != TicketStatus.PENDING_APPROVAL:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -292,6 +345,8 @@ def approve_or_reject_refund(db: Session, ticket_id: int, approved: bool, amount
                 "ticket_text": item.ticket_text,
                 "ticket_id": item.id,
                 "email": item.email or "",
+                "company_id": item.company_id,
+                "user_id": item.user_id,
                 "skip_billing": True,
                 "refund_approved": False,
             },
@@ -301,14 +356,16 @@ def approve_or_reject_refund(db: Session, ticket_id: int, approved: bool, amount
     return _finish(db, item, result)
 
 
-def provide_ticket_email(db: Session, ticket_id: int, email: str) -> dict:
+def provide_ticket_email(
+    db: Session,
+    ticket_id: int,
+    email: str,
+    *,
+    company_id: int | None = None,
+    user_id: int | None = None,
+) -> dict:
     """Resume the same thread with the caller's email."""
-    item = crud.get_item(db, ticket_id)
-    if item is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Ticket not found",
-        )
+    item = _owned_item(db, ticket_id, company_id, user_id)
     config = {"configurable": {"thread_id": str(ticket_id)}}
     snapshot = graph.get_state(config)
     pending = snapshot.interrupts

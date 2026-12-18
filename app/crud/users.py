@@ -22,6 +22,25 @@ def get_users(db: Session, skip: int = 0, limit: int = 10) -> list[User]:
     return db.query(User).offset(skip).limit(limit).all()
 
 
+def get_company_users(db: Session, company_id: int) -> list[User]:
+    """Users in one company, in id order."""
+    return (
+        db.query(User)
+        .filter(User.company_id == company_id)
+        .order_by(User.id)
+        .all()
+    )
+
+
+def get_company_user(db: Session, user_id: int, company_id: int) -> User | None:
+    """One user in this company, or None."""
+    return (
+        db.query(User)
+        .filter(User.id == user_id, User.company_id == company_id)
+        .first()
+    )
+
+
 def authenticate_user(db: Session, email: str, password: str) -> User | None:
     """Return the staff user if email + password match, otherwise None."""
     user = get_user_by_email(db, email)
@@ -32,11 +51,18 @@ def authenticate_user(db: Session, email: str, password: str) -> User | None:
     return user
 
 
-def create_user(db: Session, user: UserCreate) -> User:
-    """Insert a staff user. The password is stored as a bcrypt hash."""
+def create_user(
+    db: Session,
+    user: UserCreate,
+    company_id: int | None = None,
+    role: str = "staff",
+) -> User:
+    """Insert a company user. The password is stored as a bcrypt hash."""
     db_user = User(
         email=user.email.lower(),
         hashed_password=hash_password(user.password),
+        company_id=company_id,
+        role=role,
     )
     db.add(db_user)
     db.commit()
@@ -57,6 +83,24 @@ def update_user(db: Session, db_user: User, user: UserUpdate) -> User:
     db.commit()
     db.refresh(db_user)
     return db_user
+
+
+def invite_staff(db: Session, company_id: int, email: str, password: str) -> User:
+    """Add a staff user to this company. Duplicate emails are rejected."""
+    normalized = email.lower()
+    if get_user_by_email(db, normalized) is not None:
+        raise ValueError("Email already registered")
+    user = User(
+        email=normalized,
+        hashed_password=hash_password(password),
+        is_active=True,
+        company_id=company_id,
+        role="staff",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
 
 
 def delete_user(db: Session, db_user: User) -> None:
