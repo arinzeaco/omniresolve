@@ -38,6 +38,7 @@ from app.crud.users import (
     get_user_by_email,
     get_users,
     invite_staff,
+    register_personal,
     update_user,
 )
 from app.crud.widget_keys import (
@@ -76,6 +77,7 @@ __all__ = [
     "publish_document",
     "regenerate_widget_key",
     "register_company",
+    "register_personal",
     "unpublish_document",
     "update_item",
     "update_user",

@@ -1,4 +1,4 @@
-"""Staff login. New companies register at POST /companies/register."""
+"""Login for every account. Personal accounts register at POST /auth/register."""
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -10,6 +10,24 @@ from app.db.session import get_db
 from app.models.user import User
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED, response_model=schemas.Token)
+def register(payload: schemas.RegisterRequest, db: Session = Depends(get_db)):
+    """Create a personal account and return its Bearer token."""
+    try:
+        user = crud.register_personal(db, payload.email, payload.password)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return schemas.Token(
+        access_token=create_access_token(str(user.id)),
+        company_id=None,
+        api_key=None,
+        role=user.role,
+    )
 
 
 @router.post("/login", response_model=schemas.Token)

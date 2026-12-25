@@ -6,7 +6,7 @@ Routers use these classes so FastAPI can:
   - hide internal fields on the way out
 """
 
-from app.schemas.auth import LoginRequest, Token
+from app.schemas.auth import LoginRequest, RegisterRequest, Token
 from app.schemas.company import ChatRequest, CompanyRegister, CompanyRegisterResponse
 from app.schemas.document import (
     DocumentResponse,
@@ -28,6 +28,7 @@ __all__ = [
     "ItemSubmitResponse",
     "ItemUpdate",
     "LoginRequest",
+    "RegisterRequest",
     "Token",
     "UserCreate",
     "UserResponse",

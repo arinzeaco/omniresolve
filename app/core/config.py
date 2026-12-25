@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     )
     ticket_rate_limit: int = 10
     ticket_rate_window_seconds: int = 60
+    # Extra browser origins for the staff dashboard, comma-separated.
+    # Localhost on any port is allowed in main.py so the Vite app can call this API.
+    cors_origins: str = ""
 
     @property
     def staff_email(self) -> str:

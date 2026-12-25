@@ -85,6 +85,24 @@ def update_user(db: Session, db_user: User, user: UserUpdate) -> User:
     return db_user
 
 
+def register_personal(db: Session, email: str, password: str) -> User:
+    """Create a normal account with no company. Duplicate emails are rejected."""
+    normalized = email.lower()
+    if get_user_by_email(db, normalized) is not None:
+        raise ValueError("Email already registered")
+    user = User(
+        email=normalized,
+        hashed_password=hash_password(password),
+        is_active=True,
+        company_id=None,
+        role="user",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
 def invite_staff(db: Session, company_id: int, email: str, password: str) -> User:
     """Add a staff user to this company. Duplicate emails are rejected."""
     normalized = email.lower()

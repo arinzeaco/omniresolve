@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.crud.documents import list_widget_documents
 from app.services.document_index import NOT_FOUND, choose_answer, search_documents
+from app.services.document_prompt import compose_excerpt_answer
 
 
 def answer_question(
@@ -40,4 +41,10 @@ def answer_question(
             "filename": None,
             "document_id": None,
         }
-    return choose_answer(hits, filenames)
+    chosen = choose_answer(hits, filenames)
+    # FAQ hits are already an answer. Excerpts go through the document prompt.
+    if chosen.get("source") == "excerpt" and chosen.get("answer"):
+        composed = compose_excerpt_answer(message, chosen["answer"])
+        if composed:
+            chosen = {**chosen, "answer": composed}
+    return chosen
