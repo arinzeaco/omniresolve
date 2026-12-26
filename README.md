@@ -1,4 +1,4 @@
-# OmniResolve (version 2)
+# OmniResolve
 
 OmniResolve is a FastAPI support-ticket service. A customer submits ticket text. A LangGraph agent classifies it, looks up similar past tickets, then either:
 
@@ -7,14 +7,22 @@ OmniResolve is a FastAPI support-ticket service. A customer submits ticket text.
 
 Tickets live in **Postgres**. Resolved tickets are also embedded into **Qdrant** so later tickets can retrieve similar resolutions.
 
-There is no chat widget, no Twitter intake, no multi-tenant accounts, and no Alembic. Tables are created with `Base.metadata.create_all()`.
+Accounts are multi-tenant. `POST /companies/register` creates a company and its first admin, and returns that company's `api_key`. Staff of a company are `admin` or `staff`. `POST /auth/register` creates a personal account with no company. A ticket, a PDF, and an FAQ widget key each belong to one company or one person, never both.
+
+Two widgets:
+
+- **Ticket chat** — `POST /chat` with the company `api_key` (`X-API-Key` or the body). Runs the ticket graph and stores the ticket on that company.
+- **FAQ widget** — `POST /widget/chat` with a separate hashed widget key. Answers from that owner's published PDFs and writes nothing.
+
+There is no Twitter intake and no Alembic. Tables are created with `Base.metadata.create_all()`. Columns added after a database already existed are applied with small `ALTER TABLE` helpers in `app/main.py`.
 
 ---
 
 ## How a ticket moves through the system
 
 ```
-POST /tickets/  { "ticket_text": "..." }
+Personal account:  POST /tickets/   Authorization: Bearer <jwt>
+Company site:      POST /chat       X-API-Key: <company api_key>
         │
         ▼
 ticket_processing.process_ticket_text
@@ -37,7 +45,7 @@ ticket_processing.process_ticket_text
              ticket saved as status=pending_approval
              refund is NOT posted yet
 
-POST /tickets/{id}/approve-refund  { "approved": true|false }  (staff JWT)
+POST /tickets/{id}/approve-refund  { "approved": true|false, "amount": optional }  (company JWT)
         │
         ├─ approved=true  → refund_node.post_refund → messages_node → END
         │                   status=resolved, upsert Qdrant
@@ -59,15 +67,34 @@ Statuses you will see on `items.status`:
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| POST | `/auth/login` | no | Staff JWT |
-| GET | `/auth/me` | Bearer | Current staff user |
-| POST | `/tickets/` | rate-limited | Submit ticket, run graph |
-| GET | `/tickets/` | no | List tickets (newest first) |
-| GET | `/tickets/{id}` | no | Read one ticket |
-| POST | `/tickets/{id}/approve-refund` | Bearer | Approve or reject a refund |
-| POST/GET/PATCH/DELETE | `/items/...` | Bearer | Staff CRUD; POST also runs the graph |
+| POST | `/auth/register` | no | Personal account and a JWT. `company_id` and `api_key` are null |
+| POST | `/auth/login` | no | JWT. A company login also returns `company_id`, `api_key`, and `role` |
+| GET | `/auth/me` | Bearer | Current user |
+| POST | `/companies/register` | no | Company, first admin, company `api_key`, and a JWT |
+| POST | `/companies/users` | company admin | Invite staff into this company |
+| GET | `/companies/users` | company admin | List users in this company |
+| PATCH | `/companies/users/{id}` | company admin | Update a user in this company |
+| POST | `/chat` | company `api_key` | Run the graph and store the ticket on that company |
+| POST | `/widget/chat` | FAQ widget key | Answer from published PDFs. Not stored |
+| POST | `/documents/upload` | admin, or a personal account | Save a PDF and start indexing. The widget stays off until publish |
+| GET | `/documents` | Bearer | Documents for this company, or for this person |
+| POST | `/documents/{id}/publish` | owner | Make a ready version live. The previous version of that file goes offline |
+| POST | `/documents/{id}/unpublish` | owner | Take this version off the widget |
+| POST | `/documents/widget-key` | admin, or a personal account | Create or replace the FAQ key. The plain key is in this response only |
+| GET | `/documents/widget-key` | Bearer | Prefix of the active FAQ key. `404` if none exists |
+| POST | `/tickets/` | personal Bearer | Submit a ticket for this person and run the graph |
+| GET | `/tickets/` | personal Bearer | This person's tickets, newest first |
+| GET | `/tickets/{id}` | personal Bearer | One ticket owned by this person |
+| POST | `/tickets/{id}/email` | personal Bearer, or company `api_key` | Resume a ticket that is waiting for an email |
+| POST | `/tickets/{id}/approve-refund` | company Bearer | Approve or reject a refund. Optional `amount` overrides the proposal |
+| POST | `/tickets/{id}/mark-repeat` | company Bearer | Staff confirm the same problem came back |
+| POST/GET/PATCH/DELETE | `/items/...` | company Bearer | This company's tickets. POST also runs the graph |
 
-Default staff (from `.env`): `admin@example.com` / `changethis`.
+`POST /tickets/`, `POST /chat`, and `POST /widget/chat` share the ticket rate limit (10 requests / 60 seconds per IP). Company staff cannot call the personal `/tickets/` list. A personal account cannot approve refunds or call `/items/`.
+
+Upload and the FAQ key are admin-only inside a company. A personal account manages its own PDFs and its own FAQ key. The company `api_key` opens tickets. The FAQ widget key only answers from published PDFs.
+
+Default company admin (from `.env`, attached to a company named OmniResolve): `admin@example.com` / `changethis`.
 
 ---
 
@@ -206,7 +233,7 @@ START → supervisor → knowledge_base
 messages_node → END
 ```
 
-Compiled with `MemorySaver()` so interrupts can resume. `thread_id` is the ticket id (string). Invoke **must** pass `config={"configurable": {"thread_id": "..."}}`.
+Compiled with `PostgresSaver` on `DATABASE_URL`, so an interrupt survives a process restart. `thread_id` is the ticket id (string). Invoke **must** pass `config={"configurable": {"thread_id": "..."}}`.
 
 ---
 
@@ -216,11 +243,12 @@ Compiled with `MemorySaver()` so interrupts can resume. `thread_id` is the ticke
 
 On import:
 
-1. `Base.metadata.create_all(bind=engine)` — create `users` and `items` in Postgres
-2. `ensure_collection()` — create Qdrant `resolved_tickets` (errors are printed, not fatal)
-3. `_seed_staff()` — insert `FIRST_SUPERUSER` if missing
+1. `Base.metadata.create_all(bind=engine)` — create `companies`, `users`, `items`, `documents`, and `widget_keys`
+2. Add columns and the one-owner checks when those tables already existed
+3. `ensure_collection()` — create Qdrant `resolved_tickets` (errors are printed, not fatal)
+4. `_seed_staff()` — insert `FIRST_SUPERUSER` as admin of the OmniResolve company if that email is missing
 
-Then builds `FastAPI(title="OmniResolve")` and mounts `/auth`, `/tickets`, `/items`.
+Then builds `FastAPI(title="OmniResolve")`, allows the local dashboard origin, and mounts `/auth`, `/companies`, `/chat`, `/documents`, `/widget`, `/tickets`, and `/items`.
 
 **`app/__init__.py`**  
 Empty package marker.
@@ -244,29 +272,41 @@ In-memory sliding window by client IP. Used on `POST /tickets/`. Raises 429.
 **`app/db/session.py`**  
 `engine` from `settings.database_url` (Postgres; sqlite `check_same_thread` still supported). `SessionLocal`. `get_db()` yields a session per request.
 
-#### `app/models/` — tables (unchanged field names)
+#### `app/models/` — tables
 
-**`app/models/item.py`** — table `items`
+**`app/models/company.py`** — table `companies`
 
-`id`, `ticket_text`, `ticket_type`, `category`, `diagnosis`, `action`, `summary`, `status`, `timestamp`.
+`id`, `name`, `api_key`, `created_at`. The `api_key` is what `POST /chat` uses to pick the tenant.
 
 **`app/models/user.py`** — table `users`
 
-`id`, `email`, `hashed_password`, `is_active`.
+`id`, `email`, `hashed_password`, `is_active`, `company_id`, `role`. `company_id` is null for a personal account (`role` `user`). A company user is `admin` or `staff`.
+
+**`app/models/item.py`** — table `items`
+
+`id`, `ticket_text`, `ticket_type`, `category`, `diagnosis`, `action`, `summary`, `email`, `status`, `timestamp`, `staff_confirmed_repeat`, `csat_score`. Exactly one of `company_id` or `user_id` is set (`ck_items_one_owner`).
+
+**`app/models/document.py`** — table `documents`
+
+PDF metadata. The file lives in object storage (`r2_key`). `status` starts as `processing`. `widget_enabled` stays false until publish. Same one-owner rule as a ticket.
+
+**`app/models/widget_key.py`** — table `widget_keys`
+
+One hashed FAQ key per company or personal account. The plain key is returned only when it is created. `POST /widget/chat` looks up the hash.
 
 **`app/models/__init__.py`**  
-Imports `Item` and `User` so `create_all` sees both tables.
+Imports the models so `create_all` sees every table.
 
-#### `app/schemas/` — request/response shapes (unchanged names)
+#### `app/schemas/` — request/response shapes
 
 **`app/schemas/item.py`**  
-`ItemCreate` (only `ticket_text`). `ItemUpdate` (all optional). `ItemResponse` (persisted row). `ItemSubmitResponse` adds `action_taken`, `action_ok`, `messages`.
+`ItemCreate` (`ticket_text`, optional `email`). `ItemUpdate` (all optional). `ItemResponse` (persisted row, including `email`, `company_id`, and `user_id`). `ItemSubmitResponse` adds `action_taken`, `action_ok`, `message`, and `messages`.
 
 **`app/schemas/user.py`**  
 `UserCreate`, `UserUpdate`, `UserResponse` (never includes the hash).
 
 **`app/schemas/auth.py`**  
-`LoginRequest`, `Token`.
+`LoginRequest`, `RegisterRequest`, `Token` (`access_token`, optional `company_id`, `api_key`, `role`).
 
 **`app/schemas/__init__.py`**  
 Re-exports the public schema classes.
@@ -291,17 +331,30 @@ Re-exports item + user helpers. Routers should go through this package.
 `get_current_user` — Bearer JWT → `users.id`. `limit_tickets` — rate limiter instance.
 
 **`app/api/auth.py`**  
-`POST /auth/login`, `GET /auth/me`. No public registration.
+`POST /auth/register` (personal account), `POST /auth/login`, `GET /auth/me`.
+
+**`app/api/companies.py`**  
+`POST /companies/register`. An admin invites, lists, and updates staff at `/companies/users`.
+
+**`app/api/chat.py`**  
+`POST /chat`. The company `api_key` chooses the tenant. The body is `message` plus an optional `email`.
+
+**`app/api/documents.py`**  
+Upload, list, publish, and unpublish PDFs for the caller's company or personal account. Company upload is admin-only. Also creates and reads the FAQ widget key.
+
+**`app/api/widget.py`**  
+`POST /widget/chat`. The FAQ key chooses the owner. The answer is not stored.
 
 **`app/api/tickets.py`**  
-Public intake + listing, plus staff refund gate:
+Personal intake and listing, plus company actions:
 
-- `POST /tickets/` → `process_ticket_text`
-- `GET /tickets/`, `GET /tickets/{id}`
-- `POST /tickets/{id}/approve-refund` body `{ "approved": bool }` → `approve_or_reject_refund`
+- `POST /tickets/`, `GET /tickets/`, `GET /tickets/{id}` — personal account only
+- `POST /tickets/{id}/email` — resume a pause that is waiting for an address
+- `POST /tickets/{id}/approve-refund` body `{ "approved": bool, "amount": optional }` — company staff
+- `POST /tickets/{id}/mark-repeat` — company staff
 
 **`app/api/routes.py`**  
-Staff `/items` CRUD. All routes require login. `POST /items/` also runs the graph.
+Company `/items` CRUD. A personal account is `403`. `POST /items/` also runs the graph.
 
 **`app/api/__init__.py`**  
 Empty package marker.
@@ -349,20 +402,26 @@ LLM is mocked (`ChatOllama.invoke`). Qdrant search/upsert are patched except the
 
 ## Data stores
 
-**Postgres `users`** — staff accounts. Seeded from `.env`.
+**Postgres `companies`** — one row per tenant. `api_key` selects the company for `POST /chat`.
 
-**Postgres `items`** — one row per ticket. Field names match the original schema (`ticket_text`, `ticket_type`, `category`, `diagnosis`, `action`, `summary`, `status`, `timestamp`).
+**Postgres `users`** — personal accounts and company staff. The `.env` admin is seeded onto the OmniResolve company.
 
-**Qdrant `resolved_tickets`** — one vector per **resolved** ticket. Payload: `ticket_id`, `ticket_text`, `resolution`.
+**Postgres `items`** — one row per ticket. A row is owned by `company_id` or `user_id`.
 
-The in-graph checkpointer is `MemorySaver` (process memory). Refund approval must hit the same running app process, or the approve path falls back to posting the refund directly / re-running diagnosis.
+**Postgres `documents`** — PDF versions. Publish sets `widget_enabled` for the FAQ widget.
+
+**Postgres `widget_keys`** — hashed FAQ keys. The company `api_key` is not stored here.
+
+**Qdrant `resolved_tickets`** — one vector per **resolved** ticket. Payload includes `ticket_id`, `ticket_text`, and `resolution`.
+
+Graph checkpoints are in Postgres (`PostgresSaver`). A paused refund or a missing-email ask can resume after a restart. If that checkpoint is already gone, an approved refund still calls `post_refund`, and a rejected one starts a new run with `skip_billing=True`.
 
 ---
 
-## Verified locally
+## Tests
 
-- `pytest tests/test_ticket_paths.py` — 6 passed
-- Postgres `omniresolve` database contains tables `items` and `users`
-- Qdrant collection `resolved_tickets` exists and accepts upsert + search
-- `POST /auth/login` returns a JWT
-- OpenAPI includes `POST /tickets/{ticket_id}/approve-refund`
+```bash
+.venv/bin/python -m pytest tests/test_ticket_paths.py tests/test_companies.py tests/test_documents.py tests/test_register.py -q
+```
+
+`test_ticket_paths.py` covers billing pause, triage save, refund approval and rejection, knowledge-base context, and Qdrant upsert/search. `test_companies.py` covers company registration and staff. `test_documents.py` covers PDF upload, publish, and the FAQ key. `test_register.py` covers a personal account and the document prompt.
