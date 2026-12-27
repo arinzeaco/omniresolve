@@ -8,8 +8,10 @@ from app import crud, schemas
 from app.api.deps import get_current_user, get_optional_user, limit_tickets
 from app.models.user import User
 from app.services.ticket_processing import (
+    approve_or_reject_password_reset,
     approve_or_reject_refund,
     process_ticket_text,
+    provide_password_answers,
     provide_ticket_email,
 )
 from app.db.session import get_db
@@ -29,6 +31,20 @@ class EmailReply(BaseModel):
 
     email: str
     api_key: str | None = None
+
+
+class PasswordAnswers(BaseModel):
+    """Body for POST /tickets/{id}/verify. api_key selects a company widget."""
+
+    answers: str
+    api_key: str | None = None
+
+
+class PasswordResetApprovalRequest(BaseModel):
+    """Body for POST /tickets/{id}/approve-password-reset."""
+
+    approved: bool
+    identity_verified: bool = False
 
 
 def _require_personal(current_user: User) -> int:
@@ -116,6 +132,56 @@ def reply_with_email(
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
     return provide_ticket_email(db, ticket_id, body.email, user_id=current_user.id)
+
+
+@router.post("/{ticket_id}/verify", response_model=schemas.ItemSubmitResponse)
+def reply_with_password_answers(
+    ticket_id: int,
+    body: PasswordAnswers,
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    """Resume a password reset that is waiting for the customer's answers."""
+    if not body.answers.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Answers are required")
+    api_key = x_api_key or body.api_key
+    if api_key:
+        company = crud.get_company_by_api_key(db, api_key)
+        if company is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid api_key")
+        item = crud.get_item_for_company(db, ticket_id, company.id)
+        if item is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+        return provide_password_answers(db, ticket_id, body.answers, company_id=company.id)
+    if current_user is None or current_user.company_id is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tenant")
+    item = crud.get_item_for_user(db, ticket_id, current_user.id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    return provide_password_answers(db, ticket_id, body.answers, user_id=current_user.id)
+
+
+@router.post("/{ticket_id}/approve-password-reset", response_model=schemas.ItemSubmitResponse)
+def approve_password_reset(
+    ticket_id: int,
+    body: PasswordResetApprovalRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Staff gate for a password reset. Approval requires identity_verified."""
+    if current_user.company_id is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No company")
+    item = crud.get_item_for_company(db, ticket_id, current_user.company_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    return approve_or_reject_password_reset(
+        db,
+        ticket_id,
+        body.approved,
+        body.identity_verified,
+        company_id=current_user.company_id,
+    )
 
 
 @router.post("/{ticket_id}/approve-refund", response_model=schemas.ItemSubmitResponse)

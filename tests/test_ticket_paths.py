@@ -1,22 +1,27 @@
 """Billing vs triage routing, HITL refunds, and knowledge-base context."""
 
+import os
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from langchain_ollama import ChatOllama
 
 from agent.graph import graph
-from agent.nodes import MISSING_EMAIL_MESSAGE, TOOL_LOG
+from agent.nodes import MISSING_EMAIL_MESSAGE, TOOL_LOG, _utcnow
 from app.db.base import Base
 from app.models.company import Company  # noqa: F401 — register companies before create_all
-from app.models.item import Item
+from app.models.item import Item, TicketStatus
 from app.models.user import User
 from app.services.ticket_processing import (
+    approve_or_reject_password_reset,
     approve_or_reject_refund,
     process_ticket_text,
+    provide_password_answers,
     provide_ticket_email,
 )
 
@@ -112,19 +117,20 @@ def test_billing_ticket_pauses_for_refund_approval(db, owner, stub_qdrant):
     stub_qdrant["upsert"].assert_not_called()
 
 
-def test_triage_ticket_is_saved(db, owner, stub_qdrant):
-    """A login ticket resolves, calls reset_password, and is indexed."""
+def test_login_ticket_asks_before_any_reset_email(db, owner, stub_qdrant):
+    """A login ticket asks the generated questions and does not email yet."""
     ticket_text = "I cannot log in to my account"
     with patch.object(ChatOllama, "invoke", _fake_invoke):
         result = process_ticket_text(db, ticket_text, email=CALLER_EMAIL, user_id=owner.id)
     assert result["ticket_type"] == "TRIAGE"
+    assert result["status"] == "processing"
+    assert "pending_interrupt" not in result
+    assert result["message"]
     row = db.query(Item).filter(Item.ticket_text == ticket_text).one()
     assert row.ticket_type == "TRIAGE"
-    assert row.id == result["id"]
-    assert row.status == "resolved"
-    assert any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
-    assert any("reset_password" in (msg.get("content") or "") for msg in result["messages"])
-    stub_qdrant["upsert"].assert_called_once()
+    assert row.status == "processing"
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+    stub_qdrant["upsert"].assert_not_called()
 
 
 def test_approved_refund_posts_and_resolves(db, owner, stub_qdrant):
@@ -241,6 +247,195 @@ def test_missing_email_asks_then_resumes(db, owner, stub_qdrant):
     row = db.query(Item).filter(Item.id == asked["id"]).one()
     assert row.email == CALLER_EMAIL
     assert row.status == "pending_approval"
+    stub_qdrant["upsert"].assert_not_called()
+
+
+def _to_password_approval(db, owner):
+    """Walk a login ticket to the staff pause. No reset email has been sent."""
+    with patch.object(ChatOllama, "invoke", _fake_invoke):
+        asked = process_ticket_text(
+            db, "I cannot log in to my account", email=CALLER_EMAIL, user_id=owner.id
+        )
+        pending = provide_password_answers(
+            db,
+            asked["id"],
+            f"The account email is {CALLER_EMAIL}",
+            user_id=owner.id,
+        )
+    return pending
+
+
+def test_password_reset_sends_only_after_staff_verify_identity(db, owner, stub_qdrant):
+    """Staff must confirm identity. The Resend tool runs only on that approval."""
+    pending = _to_password_approval(db, owner)
+    assert pending["status"] == "pending_approval"
+    assert pending["action"] == "reset password"
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+    with pytest.raises(HTTPException) as denied:
+        approve_or_reject_password_reset(
+            db, pending["id"], approved=True, identity_verified=False, user_id=owner.id
+        )
+    assert denied.value.status_code == 400
+    with (
+        patch.dict(os.environ, {"RESEND_API_KEY": "re_test"}),
+        patch("agent.nodes.resend.Emails.send", return_value={"id": "email_1"}) as send,
+        patch.object(ChatOllama, "invoke", _fake_invoke),
+    ):
+        result = approve_or_reject_password_reset(
+            db, pending["id"], approved=True, identity_verified=True, user_id=owner.id
+        )
+    send.assert_called_once()
+    assert send.call_args.args[0]["to"] == [CALLER_EMAIL]
+    assert "html" not in send.call_args.args[0]
+    assert result["status"] == "resolved"
+    assert any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+    stub_qdrant["upsert"].assert_called()
+
+
+def test_unknown_email_asks_again_then_a_match_can_wait_for_staff(db, owner, stub_qdrant):
+    """An address we have never stored is rejected in the chat, and the right one continues."""
+    with patch.object(ChatOllama, "invoke", _fake_invoke):
+        asked = process_ticket_text(
+            db, "I cannot log in to my account", email=CALLER_EMAIL, user_id=owner.id
+        )
+        retry = provide_password_answers(
+            db, asked["id"], "Please use other@example.com instead", user_id=owner.id
+        )
+        assert retry["status"] == "processing"
+        assert retry["action"] == "verify identity"
+        assert "pending_interrupt" not in retry
+        assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+        pending = provide_password_answers(
+            db,
+            asked["id"],
+            f"The account email is {CALLER_EMAIL}",
+            user_id=owner.id,
+        )
+    assert pending["status"] == "pending_approval"
+    assert pending["action"] == "reset password"
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+    stub_qdrant["upsert"].assert_not_called()
+
+
+def test_known_email_for_another_account_asks_again(db, owner, stub_qdrant):
+    """An address on file that is not this ticket's email does not open approval."""
+    db.add(
+        Item(
+            ticket_text="Older order question",
+            ticket_type="TRIAGE",
+            email="other@example.com",
+            user_id=owner.id,
+            status=TicketStatus.OPEN,
+        )
+    )
+    db.commit()
+    with patch.object(ChatOllama, "invoke", _fake_invoke):
+        asked = process_ticket_text(
+            db, "I cannot log in to my account", email=CALLER_EMAIL, user_id=owner.id
+        )
+        result = provide_password_answers(
+            db, asked["id"], "My email is other@example.com", user_id=owner.id
+        )
+    assert result["status"] == "processing"
+    assert result["action"] == "verify identity"
+    assert "pending_interrupt" not in result
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+
+
+def test_unclear_password_reply_asks_the_question_again(db, owner, stub_qdrant):
+    """A reply with no account email stays in the conversation."""
+    with patch.object(ChatOllama, "invoke", _fake_invoke):
+        asked = process_ticket_text(
+            db, "I cannot log in to my account", email=CALLER_EMAIL, user_id=owner.id
+        )
+        result = provide_password_answers(db, asked["id"], "I like pizza", user_id=owner.id)
+    assert result["status"] == "processing"
+    assert result["action"] == "verify identity"
+    assert "pending_interrupt" not in result
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+
+
+def test_repeated_bad_password_replies_escalate(db, owner, stub_qdrant):
+    """Three replies that never confirm the account stop the reset with no approval."""
+    with patch.object(ChatOllama, "invoke", _fake_invoke):
+        asked = process_ticket_text(
+            db, "I cannot log in to my account", email=CALLER_EMAIL, user_id=owner.id
+        )
+        first = provide_password_answers(db, asked["id"], "hello", user_id=owner.id)
+        second = provide_password_answers(db, asked["id"], "still no", user_id=owner.id)
+        result = provide_password_answers(db, asked["id"], "nope", user_id=owner.id)
+    assert first["status"] == "processing"
+    assert second["status"] == "processing"
+    assert result["status"] == "open"
+    assert result["action"] == "escalate password reset"
+    assert "pending_interrupt" not in result
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+    stub_qdrant["upsert"].assert_not_called()
+
+
+def test_answers_that_contradict_context_escalate(db, owner, stub_qdrant):
+    """A matching email with a contradicting fact never opens staff approval."""
+    stub_qdrant["search"].return_value = [
+        {
+            "ticket_id": 99,
+            "ticket_text": "Last order 1001",
+            "resolution": "Reset after the order number matched",
+        }
+    ]
+
+    def mismatch_invoke(self, prompt, **kwargs):
+        text = prompt if isinstance(prompt, str) else str(prompt)
+        if "reply mismatch if an answer contradicts" in text.lower():
+            mock = MagicMock()
+            mock.content = "MISMATCH"
+            return mock
+        return _fake_invoke(self, prompt, **kwargs)
+
+    with patch.object(ChatOllama, "invoke", mismatch_invoke):
+        asked = process_ticket_text(
+            db, "I cannot log in to my account", email=CALLER_EMAIL, user_id=owner.id
+        )
+        result = provide_password_answers(
+            db,
+            asked["id"],
+            f"The account email is {CALLER_EMAIL}. My last order was 9999.",
+            user_id=owner.id,
+        )
+    assert result["status"] == "open"
+    assert result["action"] == "escalate password reset"
+    assert "pending_interrupt" not in result
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+
+
+def test_suspicious_password_request_skips_approval(db, owner, stub_qdrant):
+    """A locked account or a new device is escalated before any staff pause."""
+    with patch.object(ChatOllama, "invoke", _fake_invoke):
+        result = process_ticket_text(
+            db,
+            "My account is locked after a login from a new device",
+            email=CALLER_EMAIL,
+            user_id=owner.id,
+        )
+    assert result["status"] == "open"
+    assert result["action"] == "escalate password reset"
+    assert "pending_interrupt" not in result
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+
+
+def test_password_reset_approval_expires_after_15_minutes(db, owner, stub_qdrant):
+    """A late approval does not send the email."""
+    pending = _to_password_approval(db, owner)
+    later = _utcnow() + timedelta(minutes=16)
+    with (
+        patch("agent.nodes._utcnow", return_value=later),
+        patch.object(ChatOllama, "invoke", _fake_invoke),
+    ):
+        result = approve_or_reject_password_reset(
+            db, pending["id"], approved=True, identity_verified=True, user_id=owner.id
+        )
+    assert result["status"] == "open"
+    assert "pending_interrupt" not in result
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
     stub_qdrant["upsert"].assert_not_called()
 
 

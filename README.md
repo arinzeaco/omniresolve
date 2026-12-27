@@ -86,6 +86,8 @@ Statuses you will see on `items.status`:
 | GET | `/tickets/` | personal Bearer | This person's tickets, newest first |
 | GET | `/tickets/{id}` | personal Bearer | One ticket owned by this person |
 | POST | `/tickets/{id}/email` | personal Bearer, or company `api_key` | Resume a ticket that is waiting for an email |
+| POST | `/tickets/{id}/verify` | personal Bearer, or company `api_key` | Answer the identity questions on a password reset |
+| POST | `/tickets/{id}/approve-password-reset` | company Bearer | Approve a password reset. `identity_verified` must be true, and the approval must be within 15 minutes |
 | POST | `/tickets/{id}/approve-refund` | company Bearer | Approve or reject a refund. Optional `amount` overrides the proposal |
 | POST | `/tickets/{id}/mark-repeat` | company Bearer | Staff confirm the same problem came back |
 | POST/GET/PATCH/DELETE | `/items/...` | company Bearer | This company's tickets. POST also runs the graph |
@@ -350,6 +352,8 @@ Personal intake and listing, plus company actions:
 
 - `POST /tickets/`, `GET /tickets/`, `GET /tickets/{id}` — personal account only
 - `POST /tickets/{id}/email` — resume a pause that is waiting for an address
+- `POST /tickets/{id}/verify` — customer answers to the generated identity questions. An unclear reply, an unknown email, or a different account email asks again on the same thread
+- `POST /tickets/{id}/approve-password-reset` body `{ "approved": bool, "identity_verified": bool }` — company staff, within 15 minutes
 - `POST /tickets/{id}/approve-refund` body `{ "approved": bool, "amount": optional }` — company staff
 - `POST /tickets/{id}/mark-repeat` — company staff
 

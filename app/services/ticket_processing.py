@@ -9,7 +9,7 @@ from langgraph.types import Command
 from sqlalchemy.orm import Session
 
 from agent.graph import graph
-from agent.nodes import extract_amount, post_refund
+from agent.nodes import approval_expired, extract_amount, post_refund
 from agent.state import ACTION_MAX_LENGTH
 from app import crud
 from app.models.item import Item, TicketStatus
@@ -184,12 +184,17 @@ def _interrupt_values(result: dict) -> list:
     return values
 
 
-def _missing_data(result: dict) -> dict | None:
-    """The email ask, when this pause is not the staff refund gate."""
+def _interrupt_of_type(result: dict, kind: str) -> dict | None:
+    """The first pause whose payload type is `kind`."""
     for value in _interrupt_values(result):
-        if isinstance(value, dict) and value.get("type") == "missing_data":
+        if isinstance(value, dict) and value.get("type") == kind:
             return value
     return None
+
+
+def _missing_data(result: dict) -> dict | None:
+    """The email ask, when this pause is not the staff refund gate."""
+    return _interrupt_of_type(result, "missing_data")
 
 
 def _missing_email_response(db: Session, item: Item, result: dict, missing: dict) -> dict:
@@ -210,6 +215,12 @@ def _finish(db: Session, item: Item, result: dict) -> dict:
         missing = _missing_data(result)
         if missing is not None:
             return _missing_email_response(db, item, result, missing)
+        verification = _interrupt_of_type(result, "password_verification")
+        if verification is not None:
+            return _missing_email_response(db, item, result, verification)
+        if _interrupt_of_type(result, "password_reset_approval") is not None:
+            item = _sync_item(db, item, result, TicketStatus.PENDING_APPROVAL)
+            return _payload(item, result)
         # This pause is the billing refund gate, so a blank label is BILLING.
         if not result.get("ticket_type"):
             result = {**result, "ticket_type": "BILLING"}
@@ -290,6 +301,74 @@ def _owned_item(
     return item
 
 
+def _pending_interrupt(config: dict):
+    """Value stored on the current pause, or None when the thread is not waiting."""
+    snapshot = graph.get_state(config)
+    pending = snapshot.interrupts
+    if not pending:
+        return None
+    return getattr(pending[0], "value", None)
+
+
+def approve_or_reject_password_reset(
+    db: Session,
+    ticket_id: int,
+    approved: bool,
+    identity_verified: bool = False,
+    *,
+    company_id: int | None = None,
+    user_id: int | None = None,
+) -> dict:
+    """Resume a password-reset pause. The email is sent only after a verified approval."""
+    item = _owned_item(db, ticket_id, company_id, user_id)
+    if item.status != TicketStatus.PENDING_APPROVAL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ticket is not awaiting password reset approval",
+        )
+    config = {"configurable": {"thread_id": str(ticket_id)}}
+    value = _pending_interrupt(config)
+    if not isinstance(value, dict) or value.get("type") != "password_reset_approval":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ticket is not awaiting password reset approval",
+        )
+    if approved and not identity_verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Staff must confirm they verified the customer's identity",
+        )
+    expired = approval_expired(str(value.get("requested_at") or ""))
+    resume_value = {
+        "approved": False if expired else approved,
+        "identity_verified": False if expired else identity_verified,
+        "expired": expired,
+    }
+    result = _invoke(db, Command(resume=resume_value), config)
+    return _finish(db, item, result)
+
+
+def provide_password_answers(
+    db: Session,
+    ticket_id: int,
+    answers: str,
+    *,
+    company_id: int | None = None,
+    user_id: int | None = None,
+) -> dict:
+    """Resume the identity questions on the same thread."""
+    item = _owned_item(db, ticket_id, company_id, user_id)
+    config = {"configurable": {"thread_id": str(ticket_id)}}
+    value = _pending_interrupt(config)
+    if not isinstance(value, dict) or value.get("type") != "password_verification":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ticket is not waiting for identity answers",
+        )
+    result = _invoke(db, Command(resume={"answers": answers}), config)
+    return _finish(db, item, result)
+
+
 def approve_or_reject_refund(
     db: Session,
     ticket_id: int,
@@ -309,6 +388,12 @@ def approve_or_reject_refund(
 
     config = {"configurable": {"thread_id": str(ticket_id)}}
     snapshot = graph.get_state(config)
+    pending_value = _pending_interrupt(config)
+    if isinstance(pending_value, dict) and pending_value.get("type") == "password_reset_approval":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ticket is awaiting password reset approval",
+        )
     if snapshot.next:
         # Still waiting inside refund_approval.
         resume_value = {"approved": approved}

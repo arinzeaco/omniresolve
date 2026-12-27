@@ -116,6 +116,15 @@ class TicketState(BaseModel):
     refund_amount: float | None = None
     refund_approved: bool = False
     skip_billing: bool = False
+    verification_questions: str = ""
+    verification_prompt: str = ""
+    verification_answers: str = ""
+    verification_history: str = ""
+    verification_attempts: int = 0
+    password_reply_accepted: bool = False
+    password_reset_requested_at: str = ""
+    password_reset_approved: bool = False
+    password_escalated: bool = False
     tool_result: str = ""
     messages: Annotated[list[AnyMessage], add_messages] = Field(default_factory=list)
 

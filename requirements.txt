@@ -17,3 +17,4 @@ sentence-transformers; python_version < "3.14"
 openai
 datasets
 pytest
+resend

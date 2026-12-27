@@ -5,8 +5,11 @@ post_refund runs only from refund_node, after staff approval.
 validate_email_node runs before diagnosis and billing and may ask for an email.
 """
 
+import os
 import re
+from datetime import datetime, timedelta
 
+import resend
 from langchain_core.messages import AIMessage
 from langchain_ollama import ChatOllama
 from langgraph.types import interrupt
@@ -101,7 +104,35 @@ def extract_amount(text: str) -> float:
 
 def reset_password(email: str) -> str:
     """Send a password reset for the given email."""
-    result = f"Password reset email sent to {email}"
+    address = (email or "").strip()
+    if not address:
+        result = "No email was provided, so no password reset was sent."
+    else:
+        api_key = os.environ.get("RESEND_API_KEY", "").strip()
+        if not api_key:
+            result = "Password reset was not sent. RESEND_API_KEY is not set."
+        else:
+            # Resend requires a from address. RESEND_FROM_EMAIL overrides the sandbox sender.
+            sender = (
+                os.environ.get("RESEND_FROM_EMAIL", "").strip()
+                or "OmniResolve <onboarding@resend.dev>"
+            )
+            try:
+                resend.api_key = api_key
+                resend.Emails.send(
+                    {
+                        "from": sender,
+                        "to": [address],
+                        "subject": "Reset your password",
+                        "text": (
+                            "We received a request to reset your password. "
+                            "If you did not ask for this, you can ignore this email."
+                        ),
+                    }
+                )
+                result = f"Password reset email sent to {address}"
+            except Exception as exc:
+                result = f"Password reset email failed for {address}: {exc}"
     TOOL_LOG.append({"tool": "reset_password", "email": email, "result": result})
     return result
 
@@ -223,8 +254,380 @@ def diagnosis_node(state: TicketState) -> dict:
     return {"diagnosis": result.content.strip(), "action_ok": False}
 
 
+PASSWORD_RESET_MINUTES = 15
+# A customer can correct an unclear or wrong email this many times. The next miss escalates.
+PASSWORD_REPLY_LIMIT = 3
+
+# Phrases that stop a reset before anyone is asked to approve it.
+_SUSPICIOUS_MARKERS = (
+    "account locked",
+    "account is locked",
+    "locked out",
+    "multiple recent attempts",
+    "multiple attempts",
+    "too many attempts",
+    "many login attempts",
+    "new device",
+    "new ip",
+    "unknown device",
+    "unrecognized device",
+)
+
+
+def _utcnow() -> datetime:
+    """Naive UTC. Tests replace this when they need a later clock."""
+    return datetime.utcnow()
+
+
+def looks_suspicious(text: str) -> bool:
+    """True for a locked account, repeated attempts, or a new device or IP."""
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in _SUSPICIOUS_MARKERS)
+
+
+def needs_password_reset(state: TicketState) -> bool:
+    """Login and password tickets use the reset flow. Other tickets do not."""
+    if state.category == "LOGIN":
+        return True
+    text = (state.ticket_text or "").lower()
+    return any(phrase in text for phrase in ("password", "log in", "login", "sign in"))
+
+
+def answers_match_account_email(account_email: str, answers: str) -> bool:
+    """Every address in the reply must be the email already stored on the ticket."""
+    expected = (account_email or "").strip().lower()
+    found = [item.lower() for item in EMAIL_RE.findall(answers or "")]
+    return bool(expected) and bool(found) and all(item == expected for item in found)
+
+
+def approval_expired(requested_at: str, *, minutes: int = PASSWORD_RESET_MINUTES) -> bool:
+    """True when the staff window has passed, or the timestamp cannot be read."""
+    raw = (requested_at or "").strip()
+    if not raw:
+        return True
+    try:
+        requested = datetime.fromisoformat(raw.replace("Z", ""))
+    except ValueError:
+        return True
+    return _utcnow() > requested + timedelta(minutes=minutes)
+
+
+def _answers_mismatch_context(state: TicketState) -> bool:
+    """Ask the model when past context exists. No context means there is nothing to contradict."""
+    if not (state.kb_context or "").strip():
+        return False
+    prompt = (
+        "Compare the customer's answers with the account context. "
+        "Reply MISMATCH if an answer contradicts the context. "
+        "Reply MATCH if the answers fit, or if the context does not contain that fact.\n"
+        f"Context:\n{state.kb_context}\n"
+        f"Answers:\n{state.verification_answers}"
+    )
+    verdict = llm.invoke(prompt).content.strip().upper()
+    return verdict.startswith("MISMATCH")
+
+
+def password_block_reason(state: TicketState) -> str:
+    """Why this reset must stop before anyone is asked, or an empty string."""
+    if looks_suspicious(state.ticket_text) or looks_suspicious(state.verification_answers):
+        return "This reset looks suspicious, so it was escalated without staff approval."
+    if not (state.email or "").strip():
+        return "No email is on this ticket, so the password reset was not sent."
+    return ""
+
+
+def _reply_emails(answers: str) -> list[str]:
+    """Addresses in one reply, lowercased, in first-seen order."""
+    found: list[str] = []
+    for item in EMAIL_RE.findall(answers or ""):
+        address = item.lower()
+        if address not in found:
+            found.append(address)
+    return found
+
+
+def _email_known_to_tenant(address: str, state: TicketState) -> bool:
+    """True when this company or person already has the address on a user or a ticket."""
+    from sqlalchemy import func
+
+    from app.models.item import Item
+    from app.models.user import User
+    from app.services.ticket_processing import _ticket_db
+
+    db = _ticket_db.get()
+    if db is None:
+        return False
+    address = (address or "").strip().lower()
+    if not address:
+        return False
+    users = db.query(User).filter(func.lower(User.email) == address)
+    items = db.query(Item).filter(func.lower(Item.email) == address)
+    if state.company_id is not None:
+        users = users.filter(User.company_id == state.company_id)
+        items = items.filter(Item.company_id == state.company_id)
+    elif state.user_id is not None:
+        users = users.filter(User.id == state.user_id)
+        items = items.filter(Item.user_id == state.user_id)
+    else:
+        return False
+    return users.first() is not None or items.first() is not None
+
+
+def _reply_kind(state: TicketState) -> str:
+    """match, unclear, unknown_email, or wrong_email."""
+    expected = (state.email or "").strip().lower()
+    found = _reply_emails(state.verification_answers)
+    if not expected or not found:
+        return "unclear"
+    if answers_match_account_email(state.email, state.verification_answers):
+        return "match"
+    others = [item for item in found if item != expected]
+    if any(_email_known_to_tenant(item, state) for item in others):
+        return "wrong_email"
+    return "unknown_email"
+
+
+def _append_history(state: TicketState, line: str) -> str:
+    prior = (state.verification_history or "").strip()
+    if not prior:
+        return line
+    return f"{prior}\n{line}"
+
+
+def _ask_again(state: TicketState, kind: str) -> str:
+    """Ask the model for the next sentence. Keep the required fact if the model omits it."""
+    instructions = {
+        "unclear": (
+            "The reply is unclear, off-topic, or not an answer. "
+            "Say that it doesn't answer the question and ask again for the email on the account."
+        ),
+        "unknown_email": (
+            "The email in the reply is not in our system. "
+            "Say that the email is not in our system and ask for the correct one."
+        ),
+        "wrong_email": (
+            "The email in the reply belongs to a different account. "
+            "Say that the email does not match the account and ask for the correct one."
+        ),
+    }
+    fallback = {
+        "unclear": (
+            "That doesn't answer the question — could you please tell me the email on the account?"
+        ),
+        "unknown_email": (
+            "That email is not in our system. Could you please reply with the email on the account?"
+        ),
+        "wrong_email": (
+            "That email does not match the account. Could you please reply with the correct one?"
+        ),
+    }
+    required = {
+        "unclear": "doesn't answer",
+        "unknown_email": "not in our system",
+        "wrong_email": "does not match",
+    }
+    prompt = (
+        "You are still verifying a customer who cannot sign in. "
+        "Write one or two short sentences in your own words. "
+        f"{instructions[kind]} "
+        "Do not reveal the account email. Do not send a reset email.\n"
+        f"Questions you asked:\n{state.verification_questions}\n"
+        f"Their reply:\n{state.verification_answers}"
+    )
+    text = llm.invoke(prompt).content.strip()
+    if required[kind] not in text.lower():
+        return fallback[kind]
+    return text
+
+
+def _password_escalation(
+    reason: str,
+    *,
+    attempts: int | None = None,
+    history: str | None = None,
+) -> dict:
+    """Stop the reset. No staff approval is offered."""
+    payload = {
+        "password_escalated": True,
+        "password_reply_accepted": False,
+        "password_reset_approved": False,
+        "action_ok": False,
+        "action_taken": parse_action("escalate password reset"),
+        "messages": [AIMessage(content=reason)],
+    }
+    if attempts is not None:
+        payload["verification_attempts"] = attempts
+    if history is not None:
+        payload["verification_history"] = history
+    return payload
+
+
+def password_questions_node(state: TicketState) -> dict:
+    """Ask the model for identity questions, or escalate a suspicious request immediately."""
+    if looks_suspicious(state.ticket_text) or not (state.email or "").strip():
+        reason = password_block_reason(state)
+        return {
+            "password_escalated": True,
+            "password_reset_approved": False,
+            "action_ok": False,
+            "action_taken": parse_action("escalate password reset"),
+            "messages": [AIMessage(content=reason)],
+        }
+    prompt = (
+        "You are helping a customer who cannot sign in. "
+        "Write 2 to 4 short questions in your own words so we can tell they own the account. "
+        "Use only the ticket and the context. Ask them to confirm the email on the account. "
+        "If the context mentions an order, a last login, or a security question, ask about that too. "
+        "Do not repeat these instructions. Do not send a reset email.\n"
+        f"Ticket: {state.ticket_text}\n"
+        f"Email on the account: {state.email}\n"
+        f"Context: {state.kb_context or 'none'}"
+    )
+    questions = llm.invoke(prompt).content.strip()
+    return {
+        "password_escalated": False,
+        "password_reply_accepted": False,
+        "verification_questions": questions,
+        "verification_prompt": questions,
+        "action_taken": parse_action("verify identity"),
+        "messages": [AIMessage(content=questions)],
+    }
+
+
+def password_answer_node(state: TicketState) -> dict:
+    """Pause until the customer answers the latest question."""
+    message = (state.verification_prompt or state.verification_questions).strip()
+    resumed = interrupt(
+        {
+            "type": "password_verification",
+            "message": message,
+            "ticket_id": state.ticket_id,
+            "email": state.email,
+        }
+    )
+    if isinstance(resumed, dict):
+        answers = str(resumed.get("answers") or "").strip()
+    else:
+        answers = str(resumed or "").strip()
+    return {"verification_answers": answers}
+
+
+def password_review_node(state: TicketState) -> dict:
+    """Accept a matching reply, ask again, or escalate with no approval."""
+    reason = password_block_reason(state)
+    if reason:
+        return _password_escalation(reason)
+    kind = _reply_kind(state)
+    if kind == "match":
+        if _answers_mismatch_context(state):
+            return _password_escalation(
+                "The answers do not match the account, so this reset was escalated."
+            )
+        requested = _utcnow().replace(microsecond=0)
+        expires = (requested + timedelta(minutes=PASSWORD_RESET_MINUTES)).isoformat() + "Z"
+        stamp = requested.isoformat() + "Z"
+        history = _append_history(state, f"Customer: {state.verification_answers}")
+        return {
+            "password_escalated": False,
+            "password_reply_accepted": True,
+            "password_reset_requested_at": stamp,
+            "verification_history": history,
+            "action_taken": parse_action("reset password"),
+            "messages": [
+                AIMessage(
+                    content=(
+                        "Password reset is waiting for staff approval "
+                        f"until {expires}.\n"
+                        f"Questions: {state.verification_questions}\n"
+                        f"Conversation:\n{history}"
+                    )
+                )
+            ],
+        }
+    attempts = state.verification_attempts + 1
+    history = _append_history(state, f"Customer: {state.verification_answers}")
+    if attempts >= PASSWORD_REPLY_LIMIT:
+        return _password_escalation(
+            "The replies still do not verify the account, so this reset was escalated.",
+            attempts=attempts,
+            history=history,
+        )
+    followup = _ask_again(state, kind)
+    history = f"{history}\nAssistant: {followup}"
+    return {
+        "password_escalated": False,
+        "password_reply_accepted": False,
+        "password_reset_approved": False,
+        "verification_attempts": attempts,
+        "verification_prompt": followup,
+        "verification_history": history,
+        "action_taken": parse_action("verify identity"),
+        "action_ok": False,
+        "messages": [AIMessage(content=followup)],
+    }
+
+
+def password_approval_node(state: TicketState) -> dict:
+    """Pause for staff. A late or unverified decision does not send email."""
+    decision = interrupt(
+        {
+            "type": "password_reset_approval",
+            "question": "Approve this password reset?",
+            "ticket_id": state.ticket_id,
+            "email": state.email,
+            "ticket_text": state.ticket_text,
+            "verification_questions": state.verification_questions,
+            "verification_answers": state.verification_answers,
+            "verification_history": state.verification_history,
+            "requested_at": state.password_reset_requested_at,
+        }
+    )
+    if approval_expired(state.password_reset_requested_at):
+        return {
+            "password_reset_approved": False,
+            "password_escalated": True,
+            "action_ok": False,
+            "messages": [
+                AIMessage(content="Password reset approval expired after 15 minutes.")
+            ],
+        }
+    approved = bool(decision.get("approved")) if isinstance(decision, dict) else bool(decision)
+    identity_verified = bool(decision.get("identity_verified")) if isinstance(decision, dict) else False
+    if not approved or not identity_verified:
+        return {
+            "password_reset_approved": False,
+            "password_escalated": True,
+            "action_ok": False,
+            "messages": [AIMessage(content="Password reset was not approved.")],
+        }
+    return {
+        "password_reset_approved": True,
+        "password_escalated": False,
+        "messages": [
+            AIMessage(content="Staff verified the customer and approved the password reset.")
+        ],
+    }
+
+
+def password_send_node(state: TicketState) -> dict:
+    """Send the reset email only after a verified staff approval."""
+    if not state.password_reset_approved or state.password_escalated:
+        return {
+            "action_ok": False,
+            "messages": [AIMessage(content="Password reset email was not sent.")],
+        }
+    result = reset_password(state.email)
+    sent = result.startswith("Password reset email sent")
+    return {
+        "action_taken": parse_action("reset password"),
+        "action_ok": sent,
+        "tool_result": result,
+        "messages": [_tool_message("reset_password", f"email={state.email!r}", result)],
+    }
+
+
 def action_taken_node(state: TicketState) -> dict:
-    """Pick a short verb phrase. Login and password actions call reset_password."""
+    """Pick a short verb phrase. A password reset is not sent from this node."""
     prompt = (
         "Given this ticket, its category, and its diagnosis, decide the single best action to take. "
         "Reply with a short verb phrase (2-6 words). No sentence. No explanation. "
@@ -240,20 +643,11 @@ def action_taken_node(state: TicketState) -> dict:
             f"Reflection: {state.reflection}"
         )
     result = llm.invoke(prompt)
-    action = parse_action(result.content)
-    messages: list[AIMessage] = []
-    tool_result = ""
-    lowered = action.lower()
-    if state.category == "LOGIN" or "password" in lowered or "reset" in lowered:
-        email = extract_email(state.ticket_text)
-        tool_result = reset_password(email)
-        messages.append(_tool_message("reset_password", f"email={email!r}", tool_result))
-        action = parse_action("reset password")
     return {
-        "action_taken": action,
+        "action_taken": parse_action(result.content),
         "action_ok": False,
-        "tool_result": tool_result,
-        "messages": messages,
+        "tool_result": "",
+        "messages": [],
     }
 
 

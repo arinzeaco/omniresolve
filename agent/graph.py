@@ -1,6 +1,7 @@
 """Compiled ticket graph: email check, supervisor, knowledge base, then triage or billing.
 
 Rejected refunds set skip_billing and re-enter at diagnosis.
+A login or password ticket asks the model for identity questions, then waits for staff.
 Reflection may retry diagnosis, then the graph ends.
 """
 
@@ -20,6 +21,12 @@ from agent.nodes import (
     knowledge_base_node,
     refund_approval_node,
     validate_email_node,
+    needs_password_reset,
+    password_questions_node,
+    password_answer_node,
+    password_review_node,
+    password_approval_node,
+    password_send_node,
 )
 from agent.supervisor import supervisor_node
 from agent.state import TicketState, TicketType
@@ -51,6 +58,36 @@ def route_after_approval(state: TicketState) -> str:
     return "diagnosis"
 
 
+def route_after_action(state: TicketState) -> str:
+    """Login and password tickets leave the normal diagnosis loop for a reset."""
+    if needs_password_reset(state):
+        return "password_questions"
+    return "reflection"
+
+
+def route_after_password_questions(state: TicketState) -> str:
+    """A suspicious request never reaches the customer or the staff pause."""
+    if state.password_escalated:
+        return "escalated"
+    return "ask"
+
+
+def route_after_password_review(state: TicketState) -> str:
+    """A matching reply opens staff approval. Anything weaker asks again."""
+    if state.password_escalated:
+        return "escalated"
+    if state.password_reply_accepted:
+        return "approve"
+    return "retry"
+
+
+def route_after_password_approval(state: TicketState) -> str:
+    """Send the email only after a verified, unexpired approval."""
+    if state.password_reset_approved and not state.password_escalated:
+        return "send"
+    return "stop"
+
+
 builder = StateGraph(TicketState)
 builder.add_node("validate_email", validate_email_node)
 builder.add_node("supervisor", supervisor_node)
@@ -64,6 +101,11 @@ builder.add_node("reflection", reflection_node)
 builder.add_node("billing", billing_node)
 builder.add_node("refund_approval", refund_approval_node)
 builder.add_node("refund", refund_node)
+builder.add_node("password_questions", password_questions_node)
+builder.add_node("password_answer", password_answer_node)
+builder.add_node("password_review", password_review_node)
+builder.add_node("password_approval", password_approval_node)
+builder.add_node("password_send", password_send_node)
 
 builder.add_node("messages_node", massages_node)
 
@@ -79,12 +121,38 @@ builder.add_conditional_edges(
 )
 builder.add_edge("triage", "diagnosis")
 builder.add_edge("diagnosis", "action_taken")
-builder.add_edge("action_taken", "reflection")
+builder.add_conditional_edges(
+    "action_taken",
+    route_after_action,
+    {"password_questions": "password_questions", "reflection": "reflection"},
+)
 builder.add_conditional_edges(
     "reflection",
     route_after_reflection,
     {"re_diagnosis": "diagnosis", "done": "messages_node"},
 )
+
+builder.add_conditional_edges(
+    "password_questions",
+    route_after_password_questions,
+    {"ask": "password_answer", "escalated": "messages_node"},
+)
+builder.add_edge("password_answer", "password_review")
+builder.add_conditional_edges(
+    "password_review",
+    route_after_password_review,
+    {
+        "approve": "password_approval",
+        "escalated": "messages_node",
+        "retry": "password_answer",
+    },
+)
+builder.add_conditional_edges(
+    "password_approval",
+    route_after_password_approval,
+    {"send": "password_send", "stop": "messages_node"},
+)
+builder.add_edge("password_send", "messages_node")
 
 builder.add_edge("billing", "refund_approval")
 builder.add_conditional_edges(
