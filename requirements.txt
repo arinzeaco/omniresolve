@@ -4,7 +4,17 @@ PyJWT
 bcrypt
 sqlalchemy
 pydantic-settings
+psycopg2-binary
 langgraph
+langgraph-checkpoint-postgres
 langchain-core
 langchain-ollama
+qdrant-client
+pypdf
+boto3
+python-multipart
+sentence-transformers; python_version < "3.14"
+openai
+datasets
 pytest
+resend

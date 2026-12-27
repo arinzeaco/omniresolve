@@ -1,8 +1,9 @@
-"""Password hashing (bcrypt) and JWT helpers.
+"""Password hashing (bcrypt), widget-key hashing, and JWT helpers.
 
 Routers never hash or decode tokens themselves — they call these functions.
 """
 
+import hashlib
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -19,6 +20,11 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, hashed: str) -> bool:
     """Return True if the plain password matches the stored hash."""
     return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
+
+
+def hash_widget_key(api_key: str) -> str:
+    """SHA-256 hex of a widget key. Callers must not log the plain key."""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
 
 
 def create_access_token(subject: str) -> str:

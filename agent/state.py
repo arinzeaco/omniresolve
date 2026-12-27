@@ -1,3 +1,5 @@
+"""Ticket graph state and parsers that coerce model text into labels."""
+
 import re
 from enum import StrEnum
 from typing import Annotated
@@ -8,11 +10,15 @@ from pydantic import BaseModel, Field, field_validator
 
 
 class TicketType(StrEnum):
+    """Supervisor label. Unknown model text becomes TRIAGE."""
+
     BILLING = "BILLING"
     TRIAGE = "TRIAGE"
 
 
 class TriageCategory(StrEnum):
+    """Triage label. Unknown model text becomes OTHER."""
+
     LOGIN = "LOGIN"
     PAYMENT = "PAYMENT"
     ACCOUNT = "ACCOUNT"
@@ -31,6 +37,7 @@ _NON_LABEL = re.compile(r"[^A-Z_]")
 
 
 def _first_token(raw: str) -> str:
+    """First word of the first line, letters and underscores only."""
     first_line = raw.strip().upper().splitlines()[0] if raw.strip() else ""
     if not first_line:
         return ""
@@ -52,10 +59,12 @@ def parse_enum(raw: str, allowed: tuple[str, ...], default: str) -> str:
 
 
 def parse_ticket_type(raw: str) -> str:
+    """BILLING or TRIAGE. Empty or unknown text is TRIAGE."""
     return parse_enum(raw, TICKET_TYPES, TicketType.TRIAGE)
 
 
 def parse_triage_category(raw: str) -> str:
+    """One triage category. Empty or unknown text is OTHER."""
     return parse_enum(raw, TRIAGE_CATEGORIES, TriageCategory.OTHER)
 
 
@@ -77,6 +86,8 @@ def parse_action(raw: str) -> str:
 
 
 class TicketState(BaseModel):
+    """State passed between nodes. `messages` accumulates via add_messages."""
+
     ticket_text: str = Field(description="Raw ticket text from the user")
     category: str = Field(
         default="",
@@ -97,11 +108,31 @@ class TicketState(BaseModel):
         description="BILLING | TRIAGE",
         max_length=16,
     )
+    kb_context: str = ""
+    ticket_id: int | None = None
+    email: str = ""
+    company_id: int | None = None
+    user_id: int | None = None
+    refund_amount: float | None = None
+    refund_approved: bool = False
+    skip_billing: bool = False
+    verification_questions: str = ""
+    verification_prompt: str = ""
+    verification_answers: str = ""
+    verification_history: str = ""
+    verification_attempts: int = 0
+    password_reply_accepted: bool = False
+    password_reset_requested_at: str = ""
+    password_reset_approved: bool = False
+    password_escalated: bool = False
+    tool_result: str = ""
     messages: Annotated[list[AnyMessage], add_messages] = Field(default_factory=list)
 
+    # `before` so a long model reply is parsed down instead of failing max_length.
     @field_validator("ticket_type", mode="before")
     @classmethod
     def _coerce_ticket_type(cls, value: object) -> str:
+        """Empty stays empty. Any other value becomes BILLING or TRIAGE."""
         if value is None or value == "":
             return ""
         if isinstance(value, TicketType):
@@ -111,6 +142,7 @@ class TicketState(BaseModel):
     @field_validator("category", mode="before")
     @classmethod
     def _coerce_category(cls, value: object) -> str:
+        """Empty stays empty. Any other value becomes a triage category or OTHER."""
         if value is None or value == "":
             return ""
         if isinstance(value, TriageCategory):
@@ -120,6 +152,7 @@ class TicketState(BaseModel):
     @field_validator("action_taken", mode="before")
     @classmethod
     def _coerce_action(cls, value: object) -> str:
+        """Empty stays empty. Any other value is cut to a short verb phrase."""
         if value is None or value == "":
             return ""
         return parse_action(str(value))
