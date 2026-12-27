@@ -191,29 +191,74 @@ def test_knowledge_base_appends_similar_tickets_before_diagnosis(db, owner, stub
     stub_qdrant["search"].assert_called()
 
 
-def test_qdrant_upsert_and_search_in_memory():
-    """Hash embeddings against in-memory Qdrant, then restore the module globals."""
+def _memory_qdrant():
+    """In-memory Qdrant with hash vectors. Caller restores the previous globals."""
     from qdrant_client import QdrantClient
 
     from app.services import qdrant_service as qs
 
-    previous_client = qs._client
-    previous_force = qs._force_hash
-    previous_size = qs._vector_size
+    previous = (qs._client, qs._force_hash, qs._vector_size)
     qs._client = QdrantClient(":memory:")
     qs._force_hash = True
     qs._vector_size = None
+    qs.ensure_collection()
+    return qs, previous
+
+
+def _restore_qdrant(qs, previous) -> None:
+    qs._client, qs._force_hash, qs._vector_size = previous
+
+
+def test_qdrant_upsert_and_search_in_memory():
+    """Hash embeddings against in-memory Qdrant, then restore the module globals."""
+    qs, previous = _memory_qdrant()
     try:
-        qs.ensure_collection()
         qs.upsert_ticket(1, "cannot log in to my account", "Sent a password reset email")
         hits = qs.search_similar("cannot sign in", top_k=3)
         assert hits
         assert hits[0]["ticket_id"] == 1
         assert hits[0]["resolution"] == "Sent a password reset email"
     finally:
-        qs._client = previous_client
-        qs._force_hash = previous_force
-        qs._vector_size = previous_size
+        _restore_qdrant(qs, previous)
+
+
+def test_search_reranks_by_rating_and_hides_weak_points():
+    """A higher rating outranks an equal cosine match. A rating under 0.3 drops out."""
+    qs, previous = _memory_qdrant()
+    try:
+        text = "cannot log in to my account"
+        qs.upsert_ticket(1, text, "Asked again", rating=0.4, csat_score=3)
+        qs.upsert_ticket(2, text, "Sent a reset", rating=1.0, csat_score=5)
+        qs.upsert_ticket(3, text, "Old weak fix", rating=0.2, csat_score=1)
+        hits = qs.search_similar(text, top_k=3)
+        assert [hit["ticket_id"] for hit in hits] == [2, 1]
+        assert hits[0]["final_score"] == pytest.approx(
+            0.7 * hits[0]["score"] + 0.3 * hits[0]["rating"]
+        )
+        assert hits[0]["csat_score"] == 5
+        stored = qs.get_client().retrieve(
+            collection_name=qs.settings.qdrant_collection,
+            ids=[1],
+            with_payload=True,
+        )
+        assert stored[0].payload["csat_score"] == 3
+        assert qs.mark_resolution_helpful(1) == pytest.approx(0.5)
+        assert qs.mark_resolution_helpful(2) == pytest.approx(1.0)
+        assert qs.mark_resolution_helpful(99) is None
+    finally:
+        _restore_qdrant(qs, previous)
+
+
+def test_search_returns_a_weak_rating_when_it_is_the_only_hit():
+    """A rating under 0.3 is still returned when nothing stronger was retrieved."""
+    qs, previous = _memory_qdrant()
+    try:
+        qs.upsert_ticket(4, "printer jam on floor 2", "Replaced the tray", rating=0.2)
+        hits = qs.search_similar("printer jam on floor 2", top_k=3)
+        assert [hit["ticket_id"] for hit in hits] == [4]
+        assert hits[0]["rating"] == pytest.approx(0.2)
+    finally:
+        _restore_qdrant(qs, previous)
 
 
 def _clear_graph_threads() -> None:

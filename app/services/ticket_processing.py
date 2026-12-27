@@ -140,6 +140,7 @@ def _index_resolved(item: Item) -> None:
             item.ticket_text,
             _resolution_text(item),
             company_id=item.company_id,
+            csat_score=item.csat_score,
         )
     except Exception:
         # Ticket is already in Postgres; vector index is best-effort.

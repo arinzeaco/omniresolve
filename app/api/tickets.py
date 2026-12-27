@@ -1,5 +1,7 @@
 """Personal ticket routes, plus company staff actions for refunds and repeats."""
 
+import logging
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -7,6 +9,7 @@ from sqlalchemy.orm import Session
 from app import crud, schemas
 from app.api.deps import get_current_user, get_optional_user, limit_tickets
 from app.models.user import User
+from app.services.qdrant_service import mark_resolution_helpful
 from app.services.ticket_processing import (
     approve_or_reject_password_reset,
     approve_or_reject_refund,
@@ -17,6 +20,7 @@ from app.services.ticket_processing import (
 from app.db.session import get_db
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
+logger = logging.getLogger(__name__)
 
 
 class RefundApprovalRequest(BaseModel):
@@ -72,6 +76,34 @@ def mark_as_repeat(
     item.staff_confirmed_repeat = True
     db.commit()
     return {"status": "marked as repeat"}
+
+
+@router.post("/{ticket_id}/mark-helpful")
+def mark_as_helpful(
+    ticket_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Staff mark a stored resolution helpful so its rating rises by 0.1."""
+    if current_user.company_id is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No company")
+    item = crud.get_item_for_company(db, ticket_id, current_user.company_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    try:
+        rating = mark_resolution_helpful(ticket_id)
+    except Exception:
+        logger.exception("Could not raise the rating for ticket %s", ticket_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Knowledge base is unavailable",
+        )
+    if rating is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This resolution is not in the knowledge base",
+        )
+    return {"status": "marked helpful", "rating": rating}
 
 
 @router.post(

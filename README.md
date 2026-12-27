@@ -90,6 +90,7 @@ Statuses you will see on `items.status`:
 | POST | `/tickets/{id}/approve-password-reset` | company Bearer | Approve a password reset. `identity_verified` must be true, and the approval must be within 15 minutes |
 | POST | `/tickets/{id}/approve-refund` | company Bearer | Approve or reject a refund. Optional `amount` overrides the proposal |
 | POST | `/tickets/{id}/mark-repeat` | company Bearer | Staff confirm the same problem came back |
+| POST | `/tickets/{id}/mark-helpful` | company Bearer | Raise that resolution's stored rating by 0.1, capped at 1.0 |
 | POST/GET/PATCH/DELETE | `/items/...` | company Bearer | This company's tickets. POST also runs the graph |
 
 `POST /tickets/`, `POST /chat`, and `POST /widget/chat` share the ticket rate limit (10 requests / 60 seconds per IP). Company staff cannot call the personal `/tickets/` list. A personal account cannot approve refunds or call `/items/`.
@@ -356,6 +357,7 @@ Personal intake and listing, plus company actions:
 - `POST /tickets/{id}/approve-password-reset` body `{ "approved": bool, "identity_verified": bool }` — company staff, within 15 minutes
 - `POST /tickets/{id}/approve-refund` body `{ "approved": bool, "amount": optional }` — company staff
 - `POST /tickets/{id}/mark-repeat` — company staff
+- `POST /tickets/{id}/mark-helpful` — company staff. The indexed resolution's rating rises by 0.1, capped at 1.0
 
 **`app/api/routes.py`**  
 Company `/items` CRUD. A personal account is `403`. `POST /items/` also runs the graph.
@@ -380,8 +382,9 @@ Empty package marker.
 | `get_client` | Qdrant at `QDRANT_URL`, or `:memory:` |
 | `ensure_collection` | create `resolved_tickets` (cosine, size from embedder) |
 | `embed_text` | ST → OpenAI → Ollama → hash |
-| `upsert_ticket(id, text, resolution)` | payload `{ticket_id, ticket_text, resolution}` |
-| `search_similar(text, top_k=3)` | nearest resolved tickets |
+| `upsert_ticket(id, text, resolution, csat_score=None)` | payload includes `rating`, `reopen_count`, `last_relapse`, and `csat_score` |
+| `search_similar(text, top_k=3)` | cosine candidates re-ranked by `0.7 * cosine + 0.3 * rating`. Ratings below 0.3 drop out when any stronger hit exists |
+| `mark_resolution_helpful(id)` | add 0.1 to that point's rating, capped at 1.0 |
 
 **`app/services/__init__.py`**  
 Exports `process_ticket_text` and `approve_or_reject_refund`.

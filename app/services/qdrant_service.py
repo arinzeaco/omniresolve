@@ -21,6 +21,15 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 DEFAULT_VECTOR_SIZE = 384
+# final_score = cosine weight * similarity + rating weight * stored rating.
+_COSINE_WEIGHT = 0.7
+_RATING_WEIGHT = 0.3
+# A weak resolution stays out of the result when any stronger one was retrieved.
+_MIN_RATING = 0.3
+_HELPFUL_STEP = 0.1
+_RATING_CAP = 1.0
+# Read past the cosine top_k so a higher rating can replace a weak neighbor.
+_RANK_POOL = 20
 
 _client: QdrantClient | None = None
 _embedder = None
@@ -150,6 +159,17 @@ def _hash_embed(text: str, size: int = DEFAULT_VECTOR_SIZE) -> list[float]:
     return [v / norm for v in values]
 
 
+def _payload_float(payload: dict, key: str, default: float) -> float:
+    """A payload number, or the default when the field is missing or not numeric."""
+    try:
+        value = payload.get(key, default)
+        if value is None:
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def upsert_ticket(
     ticket_id: int,
     ticket_text: str,
@@ -158,6 +178,7 @@ def upsert_ticket(
     reopen_count: int = 0,
     last_relapse: str | None = None,
     company_id: int | None = None,
+    csat_score: int | None = None,
 ) -> None:
     """Embed a resolved ticket and upsert it into Qdrant."""
     client = get_client()
@@ -173,6 +194,7 @@ def upsert_ticket(
             "reopen_count": reopen_count,
             "last_relapse": last_relapse,
             "company_id": company_id,
+            "csat_score": csat_score,
         },
     )
     client.upsert(collection_name=settings.qdrant_collection, points=[point])
@@ -184,13 +206,17 @@ def search_similar(
     exclude_ticket_id: int | None = None,
     company_id: int | None = None,
 ) -> list[dict]:
-    """Return the top similar resolved tickets with payload fields."""
+    """Return similar resolutions re-ranked by cosine similarity and stored rating.
+
+    `score` stays the cosine similarity. `final_score` is 0.7 * score + 0.3 * rating.
+    A rating below 0.3 is left out when any other hit is strong enough.
+    """
     client = get_client()
     ensure_collection(client)
     vector = embed_text(ticket_text)
     query_filter = None
     if company_id is not None:
-        # Same ranking. Only this company's points are candidates.
+        # Same company filter. Ranking happens after the cosine query.
         query_filter = Filter(
             must=[
                 FieldCondition(
@@ -199,35 +225,63 @@ def search_similar(
                 )
             ]
         )
+    pool = max(top_k, _RANK_POOL)
     response = client.query_points(
         collection_name=settings.qdrant_collection,
         query=vector,
         query_filter=query_filter,
-        # Ask for one extra hit so dropping the current ticket still leaves top_k.
-        limit=top_k + (1 if exclude_ticket_id is not None else 0),
+        # One extra slot so dropping the current ticket still fills the pool.
+        limit=pool + (1 if exclude_ticket_id is not None else 0),
         with_payload=True,
     )
     hits = getattr(response, "points", response) or []
-    results: list[dict] = []
+    ranked: list[dict] = []
     for hit in hits:
         payload = hit.payload or {}
         ticket_id = payload.get("ticket_id")
         if exclude_ticket_id is not None and ticket_id == exclude_ticket_id:
             continue
-        results.append(
+        cosine = _payload_float({"score": getattr(hit, "score", None)}, "score", 0.0)
+        rating = _payload_float(payload, "rating", 1.0)
+        ranked.append(
             {
                 "ticket_id": ticket_id,
                 "ticket_text": payload.get("ticket_text", ""),
                 "resolution": payload.get("resolution", ""),
-                "score": getattr(hit, "score", None),
-                "rating": payload.get("rating",1.0),
-                "reopen_count": payload.get("reopen_count",0),
-                "last_relapse": payload.get("last_relapse",None)
+                "score": cosine,
+                "rating": rating,
+                "final_score": _COSINE_WEIGHT * cosine + _RATING_WEIGHT * rating,
+                "reopen_count": payload.get("reopen_count", 0),
+                "last_relapse": payload.get("last_relapse", None),
+                "csat_score": payload.get("csat_score"),
             }
         )
-        if len(results) >= top_k:
-            break
-    return results
+    eligible = [item for item in ranked if item["rating"] >= _MIN_RATING]
+    # Keep a weak hit only when every retrieved point is below the threshold.
+    chosen = eligible if eligible else ranked
+    chosen.sort(key=lambda item: item["final_score"], reverse=True)
+    return chosen[:top_k]
+
+
+def mark_resolution_helpful(ticket_id: int) -> float | None:
+    """Raise one stored rating by 0.1, capped at 1.0. None when the point is absent."""
+    client = get_client()
+    found = client.retrieve(
+        collection_name=settings.qdrant_collection,
+        ids=[int(ticket_id)],
+        with_payload=True,
+    )
+    if not found:
+        return None
+    payload = found[0].payload or {}
+    rating = min(_RATING_CAP, _payload_float(payload, "rating", 1.0) + _HELPFUL_STEP)
+    client.set_payload(
+        collection_name=settings.qdrant_collection,
+        payload={"rating": rating},
+        points=[int(ticket_id)],
+    )
+    return rating
+
 
 def update_ticket_score(ticket_id: int, rating: float, reopen_count: int, last_relapse: str | None) -> None:
     """Update the success fields on an existing Qdrant point."""
