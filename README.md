@@ -120,6 +120,15 @@ cd /Users/mac/IdeaProjects/omniresolve
 
 Open [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
 
+Staging and production use the same Compose file. Copy the env file, replace the `change_me` secrets, then build:
+
+```bash
+cp .env.staging .env    # or: cp .env.production .env
+docker compose up --build
+```
+
+The API is on port 8000. Postgres is 16 and Qdrant is on 6333, both with named volumes. `OLLAMA_HOST` points at Ollama on the machine running Docker. Set `CORS_ORIGINS` to the dashboard origin when it is not localhost. Set `FIRST_SUPERUSER` and `FIRST_SUPERUSER_PASSWORD` before the first boot. That pair becomes the OmniResolve company admin.
+
 ```bash
 .venv/bin/python -m pytest tests/test_ticket_paths.py -q
 ```
@@ -149,7 +158,11 @@ Loaded by `app/core/config.py`. Current keys:
 
 - `DATABASE_URL=postgresql://mac@localhost:5432/omniresolve`
 - `QDRANT_URL=http://localhost:6333`
-- `SECRET_KEY`, `FIRST_SUPERUSER`, `FIRST_SUPERUSER_PASSWORD`
+- `QDRANT_COLLECTION` (default `resolved_tickets`)
+- `SECRET_KEY`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL`
+- `FIRST_SUPERUSER`, `FIRST_SUPERUSER_PASSWORD`
+
+`.env.example`, `.env.staging`, and `.env.production` are the Compose templates. `.env` itself stays untracked.
 
 **`requirements.txt`**  
 FastAPI stack, SQLAlchemy, `psycopg2-binary`, LangGraph, `langchain-ollama`, `qdrant-client`, `openai`, pytest. `sentence-transformers` is only installed on Python &lt; 3.14 (no Torch wheel on 3.14).

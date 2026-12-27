@@ -14,6 +14,7 @@ from langchain_core.messages import AIMessage
 from langchain_ollama import ChatOllama
 from langgraph.types import interrupt
 
+from app.core.config import settings
 from agent.state import (
     TRIAGE_CATEGORIES,
     TicketState,
@@ -108,13 +109,15 @@ def reset_password(email: str) -> str:
     if not address:
         result = "No email was provided, so no password reset was sent."
     else:
-        api_key = os.environ.get("RESEND_API_KEY", "").strip()
+        # The process environment wins so tests and Compose can override .env.
+        api_key = os.environ.get("RESEND_API_KEY", "").strip() or settings.resend_api_key.strip()
         if not api_key:
             result = "Password reset was not sent. RESEND_API_KEY is not set."
         else:
             # Resend requires a from address. RESEND_FROM_EMAIL overrides the sandbox sender.
             sender = (
                 os.environ.get("RESEND_FROM_EMAIL", "").strip()
+                or settings.resend_from_email.strip()
                 or "OmniResolve <onboarding@resend.dev>"
             )
             try:

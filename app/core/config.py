@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_embedding_model: str = "text-embedding-3-small"
     secret_key: str = "change-this-dev-secret-use-32-bytes"  # used to sign JWTs
+    resend_api_key: str = ""
+    resend_from_email: str = ""
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
     api_key: str = "dev-api-key-change-me"  # X-API-Key for admin user routes

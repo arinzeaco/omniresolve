@@ -321,6 +321,9 @@ def test_password_reset_sends_only_after_staff_verify_identity(db, owner, stub_q
             db, pending["id"], approved=True, identity_verified=False, user_id=owner.id
         )
     assert denied.value.status_code == 400
+    held = db.query(Item).filter(Item.id == pending["id"]).one()
+    assert held.status == "pending_approval"
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
     with (
         patch.dict(os.environ, {"RESEND_API_KEY": "re_test"}),
         patch("agent.nodes.resend.Emails.send", return_value={"id": "email_1"}) as send,
@@ -385,6 +388,7 @@ def test_known_email_for_another_account_asks_again(db, owner, stub_qdrant):
     assert result["action"] == "verify identity"
     assert "pending_interrupt" not in result
     assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+    stub_qdrant["upsert"].assert_not_called()
 
 
 def test_unclear_password_reply_asks_the_question_again(db, owner, stub_qdrant):
@@ -398,6 +402,7 @@ def test_unclear_password_reply_asks_the_question_again(db, owner, stub_qdrant):
     assert result["action"] == "verify identity"
     assert "pending_interrupt" not in result
     assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+    stub_qdrant["upsert"].assert_not_called()
 
 
 def test_repeated_bad_password_replies_escalate(db, owner, stub_qdrant):
@@ -410,7 +415,12 @@ def test_repeated_bad_password_replies_escalate(db, owner, stub_qdrant):
         second = provide_password_answers(db, asked["id"], "still no", user_id=owner.id)
         result = provide_password_answers(db, asked["id"], "nope", user_id=owner.id)
     assert first["status"] == "processing"
+    assert first["action"] == "verify identity"
+    assert "pending_interrupt" not in first
     assert second["status"] == "processing"
+    assert second["action"] == "verify identity"
+    assert "pending_interrupt" not in second
+    assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
     assert result["status"] == "open"
     assert result["action"] == "escalate password reset"
     assert "pending_interrupt" not in result
@@ -450,6 +460,7 @@ def test_answers_that_contradict_context_escalate(db, owner, stub_qdrant):
     assert result["action"] == "escalate password reset"
     assert "pending_interrupt" not in result
     assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+    stub_qdrant["upsert"].assert_not_called()
 
 
 def test_suspicious_password_request_skips_approval(db, owner, stub_qdrant):
@@ -465,6 +476,7 @@ def test_suspicious_password_request_skips_approval(db, owner, stub_qdrant):
     assert result["action"] == "escalate password reset"
     assert "pending_interrupt" not in result
     assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
+    stub_qdrant["upsert"].assert_not_called()
 
 
 def test_password_reset_approval_expires_after_15_minutes(db, owner, stub_qdrant):
@@ -479,6 +491,7 @@ def test_password_reset_approval_expires_after_15_minutes(db, owner, stub_qdrant
             db, pending["id"], approved=True, identity_verified=True, user_id=owner.id
         )
     assert result["status"] == "open"
+    assert result["action"] == "reset password"
     assert "pending_interrupt" not in result
     assert not any(entry["tool"] == "reset_password" for entry in TOOL_LOG)
     stub_qdrant["upsert"].assert_not_called()
