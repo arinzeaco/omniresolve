@@ -71,9 +71,13 @@ Statuses you will see on `items.status`:
 | POST | `/auth/login` | no | JWT. A company login also returns `company_id`, `api_key`, and `role` |
 | GET | `/auth/me` | Bearer | Current user |
 | POST | `/companies/register` | no | Company, first admin, company `api_key`, and a JWT |
-| POST | `/companies/users` | company admin | Invite staff into this company |
+| POST | `/companies/users/invite` | company admin | Email a staff invite. Body is `email` only |
+| POST | `/companies/users/{id}/resend-invite` | company admin | Email a new link for a pending invite |
+| POST | `/companies/users/{id}/promote-admin` | company admin | Change a staff member in this company to admin |
 | GET | `/companies/users` | company admin | List users in this company |
 | PATCH | `/companies/users/{id}` | company admin | Update a user in this company |
+| GET | `/companies/invites/{token}` | no | Page where the invited person sets a password |
+| POST | `/companies/invites/{token}/accept` | no | Set the password and activate the staff account |
 | POST | `/chat` | company `api_key` | Run the graph and store the ticket on that company |
 | POST | `/widget/chat` | FAQ widget key | Answer from published PDFs. Not stored |
 | POST | `/documents/upload` | admin, or a personal account | Save a PDF and start indexing. The widget stays off until publish |
@@ -333,7 +337,10 @@ Re-exports the public schema classes.
 `get_item`, `get_items` (id desc), `create_item(**fields)`, `update_item`, `delete_item`.
 
 **`app/crud/users.py`**  
-`get_user`, `get_user_by_email`, `get_users`, `authenticate_user`, `create_user` (hashes password), `update_user`, `delete_user`.
+`get_user`, `get_user_by_email`, `get_users`, `authenticate_user`, `create_user` (hashes password), `update_user`, `delete_user`, `invite_staff` (active staff, for callers that already have a password).
+
+**`app/crud/staff_invites.py`**  
+`create_pending_staff`, `resend_pending_invite`, `accept_invite`, `promote_to_admin`. The plain invite token is emailed once. The database stores its SHA-256 hash and a 48-hour expiry. `promote_to_admin` writes an `audit_events` row with the actor, the target, and the time.
 
 **`app/crud/user.py`**  
 Re-exports `users.py` for the older import path.
@@ -350,7 +357,7 @@ Re-exports item + user helpers. Routers should go through this package.
 `POST /auth/register` (personal account), `POST /auth/login`, `GET /auth/me`.
 
 **`app/api/companies.py`**  
-`POST /companies/register`. An admin invites, lists, and updates staff at `/companies/users`.
+`POST /companies/register` is unchanged: it creates the company and its first admin. An admin invites staff with `POST /companies/users/invite` (email only). The email links to `GET /companies/invites/{token}`, which expires after 48 hours. Setting a password activates that account as staff. An expired or used link shows an error and a resend button. An admin can also resend with `POST /companies/users/{id}/resend-invite` while the account is still pending. `POST /companies/users/{id}/promote-admin` changes staff in the same company to admin, stores who did it and when, and returns 400 when the target is already an admin. A staff caller, or a target in another company, gets 403. Ticket and document permission checks are unchanged.
 
 **`app/api/chat.py`**  
 `POST /chat`. The company `api_key` chooses the tenant. The body is `message` plus an optional `email`.

@@ -1,6 +1,7 @@
 """Company database operations."""
 
 import secrets
+from datetime import datetime
 
 from sqlalchemy.orm import Session
 
@@ -61,6 +62,7 @@ def register_company(db: Session, name: str, email: str, password: str) -> tuple
         is_active=True,
         company_id=company.id,
         role="admin",
+        activated_at=datetime.utcnow(),
     )
     db.add(user)
     db.commit()

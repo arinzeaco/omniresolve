@@ -1,5 +1,7 @@
 """User database operations — staff accounts only."""
 
+from datetime import datetime
+
 from sqlalchemy.orm import Session
 
 from app.core.security import hash_password, verify_password
@@ -63,6 +65,7 @@ def create_user(
         hashed_password=hash_password(user.password),
         company_id=company_id,
         role=role,
+        activated_at=datetime.utcnow(),
     )
     db.add(db_user)
     db.commit()
@@ -96,6 +99,7 @@ def register_personal(db: Session, email: str, password: str) -> User:
         is_active=True,
         company_id=None,
         role="user",
+        activated_at=datetime.utcnow(),
     )
     db.add(user)
     db.commit()
@@ -114,6 +118,7 @@ def invite_staff(db: Session, company_id: int, email: str, password: str) -> Use
         is_active=True,
         company_id=company_id,
         role="staff",
+        activated_at=datetime.utcnow(),
     )
     db.add(user)
     db.commit()

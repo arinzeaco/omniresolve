@@ -1,6 +1,6 @@
 """User table — company accounts, admin or staff."""
 
-from sqlalchemy import Boolean, Column, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
 
 from app.db.base import Base
 
@@ -16,3 +16,5 @@ class User(Base):
     is_active = Column(Boolean, default=True, nullable=False)
     company_id = Column(Integer, ForeignKey("companies.id"), nullable=True, index=True)
     role = Column(String(20), default="staff", nullable=False)  # "admin" or "staff"
+    # Null only while an emailed invite has not set a password.
+    activated_at = Column(DateTime, nullable=True)

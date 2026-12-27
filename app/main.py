@@ -15,7 +15,15 @@ from app.api.widget import router as widget_router
 from app.core.config import settings
 from app.db.base import Base
 from app.db.session import SessionLocal, engine
-from app.models import Company, Document, Item, User, WidgetKey  # noqa: F401 — register tables on Base.metadata
+from app.models import (  # noqa: F401 — register tables on Base.metadata
+    AuditEvent,
+    Company,
+    Document,
+    Item,
+    StaffInvite,
+    User,
+    WidgetKey,
+)
 from app.services.qdrant_service import ensure_collection
 
 # Import-time create_all: a down database fails the process before it serves.
@@ -61,6 +69,7 @@ def _add_check(table: str, name: str, expression: str) -> None:
 if "users" in inspect(engine).get_table_names():
     _add_column("users", "company_id", "company_id INTEGER")
     _add_column("users", "role", "role VARCHAR(20) NOT NULL DEFAULT 'staff'")
+    _add_column("users", "activated_at", "activated_at TIMESTAMP")
     _clear_plaintext_user_keys()
 if "items" in inspect(engine).get_table_names():
     _add_column("items", "company_id", "company_id INTEGER")

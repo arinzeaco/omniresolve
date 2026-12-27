@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 from app.api.companies import router as company_router
 from app.core.security import create_access_token
 from app.crud.companies import get_company_by_api_key, register_company
+from app.crud.users import invite_staff
 from app.crud.item import (
     create_item,
     get_item_for_company,
@@ -89,21 +90,15 @@ def test_admin_invites_staff_and_staff_cannot_manage_users():
         client = TestClient(app)
         admin_headers = {"Authorization": f"Bearer {create_access_token(str(admin.id))}"}
 
-        invited = client.post(
-            "/companies/users",
-            json={"email": "s@acme.test", "password": "password1"},
-            headers=admin_headers,
-        )
-        assert invited.status_code == 201
-        staff = invited.json()
-        assert staff["role"] == "staff"
-        assert staff["company_id"] == company.id
+        staff_user = invite_staff(db, company.id, "s@acme.test", "password1")
+        assert staff_user.role == "staff"
+        assert staff_user.company_id == company.id
 
-        staff_headers = {"Authorization": f"Bearer {create_access_token(str(staff['id']))}"}
+        staff_headers = {"Authorization": f"Bearer {create_access_token(str(staff_user.id))}"}
         assert client.get("/companies/users", headers=staff_headers).status_code == 403
         assert client.post(
-            "/companies/users",
-            json={"email": "other@acme.test", "password": "password1"},
+            "/companies/users/invite",
+            json={"email": "other@acme.test"},
             headers=staff_headers,
         ).status_code == 403
 
@@ -117,7 +112,7 @@ def test_admin_invites_staff_and_staff_cannot_manage_users():
         ).status_code == 404
 
         paused = client.patch(
-            f"/companies/users/{staff['id']}",
+            f"/companies/users/{staff_user.id}",
             json={"is_active": False},
             headers=admin_headers,
         )

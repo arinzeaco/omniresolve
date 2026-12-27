@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     secret_key: str = "change-this-dev-secret-use-32-bytes"  # used to sign JWTs
     resend_api_key: str = ""
     resend_from_email: str = ""
+    # Invite links in email use this origin. Compose and local uvicorn both serve the page.
+    public_base_url: str = "http://localhost:8000"
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
     api_key: str = "dev-api-key-change-me"  # X-API-Key for admin user routes

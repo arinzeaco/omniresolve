@@ -16,19 +16,21 @@ from app.schemas.document import (
     WidgetKeyStatus,
 )
 from app.schemas.item import ItemCreate, ItemResponse, ItemSubmitResponse, ItemUpdate
-from app.schemas.user import UserCreate, UserResponse, UserUpdate
+from app.schemas.user import InviteAccept, StaffInviteRequest, UserCreate, UserResponse, UserUpdate
 
 __all__ = [
     "ChatRequest",
     "CompanyRegister",
     "CompanyRegisterResponse",
     "DocumentResponse",
+    "InviteAccept",
     "ItemCreate",
     "ItemResponse",
     "ItemSubmitResponse",
     "ItemUpdate",
     "LoginRequest",
     "RegisterRequest",
+    "StaffInviteRequest",
     "Token",
     "UserCreate",
     "UserResponse",
